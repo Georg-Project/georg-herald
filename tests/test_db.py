@@ -4,6 +4,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select, text
 
+from _phones import SYNTHETIC_PHONE
 from herald.config import HeraldSettings
 from herald.db.models import Blast, BlastChannel, DncChannel, DncEntry, DncSource, User, UserRole
 from herald.db.session import create_database_engine, create_session_factory
@@ -31,7 +32,7 @@ def test_alembic_wal_and_orm_crud(tmp_path: Path) -> None:
         user = User(email="admin@example.test", role=UserRole.ADMIN, password_hash="hash")
         session.add(user)
         box = SecretBox("test-secret")
-        phone = "+15551234567"
+        phone = SYNTHETIC_PHONE
         dnc = DncEntry(
             phone_hash=hash_phone(phone, "test-secret"),
             phone_e164_enc=box.encrypt(phone),

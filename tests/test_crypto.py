@@ -1,17 +1,18 @@
 import time
 
+from _phones import SYNTHETIC_PHONE
 from herald.security.crypto import SecretBox, hash_phone, sign_media_token, verify_media_token
 
 
 def test_secret_box_round_trip() -> None:
     box = SecretBox("test-secret")
-    ciphertext = box.encrypt("+15551234567")
-    assert ciphertext != b"+15551234567"
-    assert box.decrypt(ciphertext) == "+15551234567"
+    ciphertext = box.encrypt(SYNTHETIC_PHONE)
+    assert ciphertext != SYNTHETIC_PHONE.encode()
+    assert box.decrypt(ciphertext) == SYNTHETIC_PHONE
 
 
 def test_hash_phone_is_deterministic_and_keyed() -> None:
-    phone = "+15551234567"
+    phone = SYNTHETIC_PHONE
     assert hash_phone(phone, "one") == hash_phone(phone, "one")
     assert hash_phone(phone, "one") != hash_phone(phone, "two")
     assert len(hash_phone(phone, "one")) == 64
