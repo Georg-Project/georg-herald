@@ -1,0 +1,207 @@
+"""Tests for ByoPlivoProvider using httpx.MockTransport — no network access."""
+
+import base64
+import hashlib
+import hmac
+import json
+
+import httpx
+import pytest
+
+from _phones import SYNTHETIC_CALLER_ID, SYNTHETIC_PHONE
+from herald.providers.plivo import ByoPlivoProvider
+
+AUTH_ID = "MATESTAUTHID0000"
+AUTH_TOKEN = "test-auth-token-value"  # noqa: S105 — synthetic test credential
+
+
+def make_provider(handler) -> ByoPlivoProvider:
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport, auth=(AUTH_ID, AUTH_TOKEN))
+    return ByoPlivoProvider(AUTH_ID, AUTH_TOKEN, client=client)
+
+
+async def test_start_mpc_call_posts_participant() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        captured["auth"] = request.headers.get("authorization", "")
+        return httpx.Response(200, json={"calls": [{"call_uuid": "uuid-1"}]})
+
+    provider = make_provider(handler)
+    result = await provider.start_mpc_call(
+        SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "https://example.test/answer"
+    )
+    assert result.call_uuid == "uuid-1"
+    assert result.mpc_name.startswith("herald_")
+    assert f"/MultiPartyCall/name_{result.mpc_name}/Participant/" in str(captured["url"])
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["role"] == "customer"
+    assert body["to"] == SYNTHETIC_PHONE
+    assert body["from"] == SYNTHETIC_CALLER_ID
+    assert body["stay_alone"] is True
+    assert "participant-speak-events" in body["status_callback_events"]
+    # Basic auth header present
+    assert str(captured["auth"]).startswith("Basic ")
+
+
+async def test_play_stop_end_mpc() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(200, json={})
+
+    provider = make_provider(handler)
+    await provider.play_mpc_audio("mpc1", "member1", "https://example.test/a.mp3")
+    await provider.stop_mpc_audio("mpc1", "member1")
+    await provider.end_mpc("mpc1")
+
+    methods = [m for m, _ in calls]
+    urls = [u for _, u in calls]
+    assert methods == ["POST", "DELETE", "DELETE"]
+    assert "/MultiPartyCall/name_mpc1/Member/member1/Play/" in urls[0]
+    assert "/MultiPartyCall/name_mpc1/Member/member1/Play/" in urls[1]
+    assert urls[2].endswith("/MultiPartyCall/name_mpc1/")
+
+
+async def test_send_sms() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(202, json={"message_uuid": ["msg-uuid-9"]})
+
+    provider = make_provider(handler)
+    result = await provider.send_sms(
+        SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "Hello", status_callback_url="https://example.test/cb"
+    )
+    assert result.message_uuid == "msg-uuid-9"
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["dst"] == SYNTHETIC_PHONE
+    assert body["src"] == SYNTHETIC_CALLER_ID
+    assert body["url"] == "https://example.test/cb"
+
+
+async def test_caller_id_verification_flow() -> None:
+    posted: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append((str(request.url), json.loads(request.content)))
+        if request.url.path.endswith("/VerifiedCallerId/"):
+            return httpx.Response(200, json={"verification_id": "vid-1"})
+        return httpx.Response(200, json={"status": "verified"})
+
+    provider = make_provider(handler)
+    verification = await provider.initiate_caller_id_verification(SYNTHETIC_CALLER_ID)
+    assert verification.verification_id == "vid-1"
+    assert posted[0][1]["phone_number"] == SYNTHETIC_CALLER_ID
+    assert posted[0][1]["channel"] == "call"
+
+    ok = await provider.verify_caller_id_otp("vid-1", "123456")
+    assert ok
+    assert "/VerifiedCallerId/Verification/vid-1/" in posted[1][0]
+    assert posted[1][1]["otp"] == "123456"
+
+
+async def test_caller_id_otp_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "bad otp"})
+
+    provider = make_provider(handler)
+    assert not await provider.verify_caller_id_otp("vid-x", "000000")
+
+
+async def test_10dlc_readiness_ready() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/10dlc/Campaign/" in request.url.path:
+            return httpx.Response(
+                200, json={"campaign_status": "ACTIVE", "brand_id": "brand-1"}
+            )
+        return httpx.Response(200, json={"campaign_id": "camp-1"})
+
+    provider = make_provider(handler)
+    readiness = await provider.check_10dlc_readiness(SYNTHETIC_CALLER_ID)
+    assert readiness.ready
+    assert readiness.missing_requirements == ()
+
+
+async def test_10dlc_readiness_missing_campaign() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    provider = make_provider(handler)
+    readiness = await provider.check_10dlc_readiness(SYNTHETIC_CALLER_ID)
+    assert not readiness.ready
+    assert "campaign_linkage" in readiness.missing_requirements
+
+
+async def test_10dlc_readiness_inactive_campaign() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/10dlc/Campaign/" in request.url.path:
+            return httpx.Response(200, json={"campaign_status": "PENDING", "brand_id": "b"})
+        return httpx.Response(200, json={"campaign_id": "camp-1"})
+
+    provider = make_provider(handler)
+    readiness = await provider.check_10dlc_readiness(SYNTHETIC_CALLER_ID)
+    assert not readiness.ready
+    assert "campaign_not_active" in readiness.missing_requirements
+
+
+async def test_10dlc_readiness_number_not_found() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": "not found"})
+
+    provider = make_provider(handler)
+    readiness = await provider.check_10dlc_readiness(SYNTHETIC_CALLER_ID)
+    assert not readiness.ready
+    assert readiness.status == "number_not_found"
+
+
+def _v3_signature(url: str, nonce: str, token: str) -> str:
+    digest = hmac.new(token.encode(), (url + nonce).encode(), hashlib.sha256).digest()
+    return base64.b64encode(digest).decode()
+
+
+def test_verify_webhook_signature_v3_valid() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook"
+    nonce = "nonce-abc"
+    sig = _v3_signature(url, nonce, AUTH_TOKEN)
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce)
+
+
+def test_verify_webhook_signature_v3_invalid() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook"
+    nonce = "nonce-abc"
+    bad = base64.b64encode(b"x" * 32).decode()
+    assert not provider.verify_webhook_signature(url, b"", bad, AUTH_TOKEN, nonce=nonce)
+    # wrong token
+    sig = _v3_signature(url, nonce, "wrong-token")
+    assert not provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce)
+    # missing signature
+    assert not provider.verify_webhook_signature(url, b"", None, AUTH_TOKEN, nonce=nonce)
+
+
+def test_verify_webhook_signature_v2_params() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook"
+    params = {"To": SYNTHETIC_PHONE, "From": SYNTHETIC_CALLER_ID}
+    base = url + "From" + SYNTHETIC_CALLER_ID + "To" + SYNTHETIC_PHONE
+    digest = hmac.new(AUTH_TOKEN.encode(), base.encode(), hashlib.sha256).digest()
+    sig = base64.b64encode(digest).decode()
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, params=params)
+
+
+async def test_http_error_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    provider = make_provider(handler)
+    with pytest.raises(httpx.HTTPStatusError):
+        await provider.send_sms(SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "hi")
