@@ -1,0 +1,49 @@
+# Production Compose stack for an always-on standalone Herald instance.
+# See docs/runbooks/st-paul-aws-deploy.md for the full operator runbook.
+services:
+  herald:
+    image: ghcr.io/georg-project/georg-herald:latest
+    build:
+      context: ..
+    restart: unless-stopped
+    env_file: .env.prod
+    environment:
+      HERALD_DATABASE_URL: sqlite:////app/data/herald.db
+      HERALD_DATA_DIR: /app/data
+    volumes:
+      # Persistent SQLite WAL database, audio uploads, and local data.
+      - ./data:/app/data
+    networks:
+      - internal
+    # Bound to the internal network only; Caddy is the sole ingress.
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - herald
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HERALD_DOMAIN: ${HERALD_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+
+networks:
+  internal:
+
+volumes:
+  caddy_data:
+  caddy_config:
