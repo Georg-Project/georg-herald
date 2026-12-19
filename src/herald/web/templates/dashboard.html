@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="card">
+  <h2>Recent blasts</h2>
+  {% if blasts %}
+  <table>
+    <thead><tr><th>Title</th><th>Channel</th><th>Status</th><th>Recipients</th><th>DNC excluded</th><th>Est. cost</th><th>Actual cost</th><th>Created</th><th></th></tr></thead>
+    <tbody>
+    {% for b in blasts %}
+      <tr>
+        <td>{{ b.title }}</td>
+        <td>{{ b.channel.value }}</td>
+        <td><span class="badge {{ 'ok' if b.status.value in ('completed',) else 'warn' if b.status.value in ('running','confirmed') else 'neutral' }}">{{ b.status.value }}</span></td>
+        <td>{{ b.recipient_count }}</td>
+        <td>{{ b.dnc_excluded_count }}</td>
+        <td>{{ '$%.4f'|format(b.estimated_cost_usd or 0) }}</td>
+        <td>{% if b.actual_cost_usd is not none %}{{ '$%.4f'|format(b.actual_cost_usd) }}{% else %}—{% endif %}</td>
+        <td class="muted">{{ b.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+        <td><a href="/blasts/{{ b.id }}">View</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No blasts yet. <a href="/blasts/new">Compose your first blast</a>.</p>
+  {% endif %}
+</div>
+{% endblock %}

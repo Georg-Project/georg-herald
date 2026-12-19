@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}Audio Library — Herald{% endblock %}
+{% block content %}
+<h1>Audio Library</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+{% if can_write %}
+<div class="row">
+<div class="card">
+  <h2>Upload audio</h2>
+  <form method="post" action="/audio/upload" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Title</label><input type="text" name="title">
+    <label>File (.mp3, .wav, .m4a, .ogg, .webm)</label>
+    <input type="file" name="file" accept=".mp3,.wav,.m4a,.ogg,.webm" required>
+    <div class="actions"><button type="submit">Upload</button></div>
+  </form>
+</div>
+<div class="card">
+  <h2>Record in browser</h2>
+  <div class="actions">
+    <button type="button" id="rec-start" class="secondary">Start</button>
+    <button type="button" id="rec-stop" class="secondary" disabled>Stop</button>
+  </div>
+  <audio id="rec-preview" controls style="display:none;width:100%;margin-top:.8rem;"></audio>
+  <form method="post" action="/audio/record" enctype="multipart/form-data" id="rec-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Title</label><input type="text" name="title" id="rec-title">
+    <input type="file" name="file" id="rec-file" style="display:none">
+    <div class="actions"><button type="submit" id="rec-upload" disabled>Upload recording</button></div>
+  </form>
+</div>
+</div>
+{% endif %}
+<div class="card">
+  <h2>Saved audio</h2>
+  {% if assets %}
+  <table>
+    <thead><tr><th>Title</th><th>Duration</th><th>Source</th><th>Player</th><th>Test call</th></tr></thead>
+    <tbody>
+    {% for a in assets %}
+      <tr>
+        <td>{{ a.title }}</td>
+        <td>{% if a.duration_seconds %}{{ '%.0f'|format(a.duration_seconds) }}s{% else %}—{% endif %}</td>
+        <td>{{ a.source.value }}</td>
+        <td><audio controls preload="none" src="{{ a.play_url }}" style="height:32px;"></audio></td>
+        <td>
+          {% if can_write %}
+          <form method="post" action="/audio/{{ a.id }}/test-call" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="tel" name="to_number" placeholder="+1XXXXXXXXXX" style="width:150px;display:inline-block;" required>
+            <button type="submit" class="secondary">Send Test Call to Me</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No audio assets yet.</p>{% endif %}
+</div>
+<script>
+(function () {
+  let recorder = null, chunks = [];
+  const startBtn = document.getElementById('rec-start');
+  const stopBtn = document.getElementById('rec-stop');
+  const preview = document.getElementById('rec-preview');
+  const fileInput = document.getElementById('rec-file');
+  const uploadBtn = document.getElementById('rec-upload');
+  if (!startBtn) return;
+  startBtn.addEventListener('click', async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        const ext = blob.type.includes('ogg') ? '.ogg' : '.webm';
+        const file = new File([blob], 'recording' + ext, { type: blob.type });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        fileInput.files = dt.files;
+        preview.src = URL.createObjectURL(blob);
+        preview.style.display = 'block';
+        uploadBtn.disabled = false;
+        stream.getTracks().forEach((t) => t.stop());
+      };
+      recorder.start();
+      startBtn.disabled = true; stopBtn.disabled = false;
+    } catch (err) {
+      alert('Microphone access was denied or is unavailable.');
+    }
+  });
+  stopBtn.addEventListener('click', () => {
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    startBtn.disabled = false; stopBtn.disabled = true;
+  });
+})();
+</script>
+{% endblock %}

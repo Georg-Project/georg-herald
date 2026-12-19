@@ -32,6 +32,9 @@ dev = [
   "mypy>=1.8,<2.0",
 ]
 
+[tool.setuptools.package-data]
+herald = ["web/templates/*.html"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

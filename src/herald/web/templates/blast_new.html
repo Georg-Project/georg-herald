@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}New Blast — Herald{% endblock %}
+{% block content %}
+<h1>Compose Blast</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+<form method="post" action="/blasts/draft" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<div class="card">
+  <h2>Message</h2>
+  <label>Title</label>
+  <input type="text" name="title" required>
+  <label>Channel</label>
+  <select name="channel" id="channel-select">
+    <option value="voice">Voice</option>
+    <option value="sms">SMS</option>
+  </select>
+  <div id="voice-fields">
+    <label>Audio asset</label>
+    <select name="audio_asset_id">
+      {% for a in assets %}<option value="{{ a.id }}">{{ a.title }}</option>{% endfor %}
+    </select>
+    {% if not assets %}<p class="muted">No audio assets — <a href="/audio">upload or record one first</a>.</p>{% endif %}
+  </div>
+  <div id="sms-fields" style="display:none;">
+    <label>Message body</label>
+    <textarea name="sms_body" id="sms-body"></textarea>
+    <p class="muted" id="segment-counter">Segments: 1 (GSM-7) — estimated cost per recipient: $0.0117</p>
+    <label style="margin-top:.5rem;"><input type="checkbox" name="append_opt_out_footer" value="yes" checked style="width:auto;"> Append opt-out footer ("Reply STOP to opt out")</label>
+    {% if ten_dlc_status != 'verified' %}
+    <p><span class="badge warn">A2P 10DLC {{ ten_dlc_status }}</span> <span class="muted">SMS delivery may be blocked or filtered until 10DLC registration is verified.</span></p>
+    {% endif %}
+  </div>
+</div>
+<div class="card">
+  <h2>Recipients</h2>
+  <label>Input method</label>
+  <select name="recipient_method" id="recipient-method">
+    <option value="paste">Paste text</option>
+    <option value="csv">Upload CSV</option>
+  </select>
+  <div id="paste-fields">
+    <label>Paste names and phone numbers</label>
+    <textarea name="pasted_text" placeholder="John Doe 202-555-0141"></textarea>
+  </div>
+  <div id="csv-fields" style="display:none;">
+    <label>CSV file (Realm export or generic)</label>
+    <input type="file" name="csv_file" accept=".csv,text/csv">
+    <label>Realm phone filter</label>
+    <select name="phone_filter">
+      <option value="mobile_only">Mobile only</option>
+      <option value="primary_preferred" selected>Primary preferred</option>
+      <option value="all">All phones</option>
+    </select>
+  </div>
+</div>
+<div class="actions"><button type="submit">Review &amp; Confirm</button></div>
+</form>
+<script>
+(function () {
+  const channel = document.getElementById('channel-select');
+  const voice = document.getElementById('voice-fields');
+  const sms = document.getElementById('sms-fields');
+  function toggleChannel() {
+    const isSms = channel.value === 'sms';
+    voice.style.display = isSms ? 'none' : 'block';
+    sms.style.display = isSms ? 'block' : 'none';
+  }
+  channel.addEventListener('change', toggleChannel);
+  toggleChannel();
+
+  const method = document.getElementById('recipient-method');
+  const paste = document.getElementById('paste-fields');
+  const csv = document.getElementById('csv-fields');
+  function toggleMethod() {
+    const isCsv = method.value === 'csv';
+    paste.style.display = isCsv ? 'none' : 'block';
+    csv.style.display = isCsv ? 'block' : 'none';
+  }
+  method.addEventListener('change', toggleMethod);
+  toggleMethod();
+
+  const body = document.getElementById('sms-body');
+  const counter = document.getElementById('segment-counter');
+  const GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u001bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+  const GSM7_EXT = "^{}\\[]~|€";
+  function analyze() {
+    const text = body.value || "";
+    let septets = 0, gsm7 = true;
+    for (const ch of text) {
+      if (GSM7_EXT.includes(ch)) septets += 2;
+      else if (GSM7_BASIC.includes(ch)) septets += 1;
+      else { gsm7 = false; break; }
+    }
+    let segments, enc;
+    if (gsm7) {
+      enc = 'GSM-7';
+      segments = septets <= 160 ? 1 : Math.ceil(septets / 153);
+    } else {
+      enc = 'UCS-2';
+      segments = text.length <= 70 ? 1 : Math.ceil(text.length / 67);
+    }
+    const cost = (segments * 0.0117).toFixed(4);
+    counter.textContent = 'Segments: ' + segments + ' (' + enc + ') — estimated cost per recipient: $' + cost;
+  }
+  if (body) { body.addEventListener('input', analyze); analyze(); }
+})();
+</script>
+{% endblock %}

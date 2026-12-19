@@ -35,7 +35,7 @@ async def test_start_mpc_call_posts_participant() -> None:
         SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "https://example.test/answer"
     )
     assert result.call_uuid == "uuid-1"
-    assert result.mpc_name.startswith("herald_")
+    assert result.mpc_name.startswith("herald-")
     assert f"/MultiPartyCall/name_{result.mpc_name}/Participant/" in str(captured["url"])
     body = captured["body"]
     assert isinstance(body, dict)
@@ -46,6 +46,22 @@ async def test_start_mpc_call_posts_participant() -> None:
     assert "participant-speak-events" in body["status_callback_events"]
     # Basic auth header present
     assert str(captured["auth"]).startswith("Basic ")
+
+
+async def test_start_mpc_call_unique_room_names() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"calls": [{"call_uuid": "uuid-x"}]})
+
+    provider = make_provider(handler)
+    first = await provider.start_mpc_call(
+        SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "https://example.test/answer"
+    )
+    second = await provider.start_mpc_call(
+        SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "https://example.test/answer"
+    )
+    assert first.mpc_name != second.mpc_name
+    assert first.mpc_name.startswith("herald-")
+    assert second.mpc_name.startswith("herald-")
 
 
 async def test_play_stop_end_mpc() -> None:

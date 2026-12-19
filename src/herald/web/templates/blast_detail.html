@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Blast — Herald{% endblock %}
+{% block content %}
+<h1>{{ blast.title }}</h1>
+<div class="card">
+  <div class="row">
+    <div><p class="muted">Status</p><p><span class="badge {{ 'ok' if blast.status.value == 'completed' else 'err' if blast.status.value in ('cancelled','failed') else 'warn' }}">{{ blast.status.value }}</span></p></div>
+    <div><p class="muted">Channel</p><p class="stat" style="font-size:1.1rem;">{{ blast.channel.value }}</p></div>
+    <div><p class="muted">Recipients</p><p class="stat">{{ blast.recipient_count }}</p></div>
+    <div><p class="muted">DNC excluded</p><p class="stat">{{ blast.dnc_excluded_count }}</p></div>
+    <div><p class="muted">Actual cost</p><p class="stat">{% if blast.actual_cost_usd is not none %}${{ '%.4f'|format(blast.actual_cost_usd) }}{% else %}—{% endif %}</p></div>
+  </div>
+  {% if blast.status.value in ('running', 'confirmed', 'draft') %}
+  <form method="post" action="/blasts/{{ blast.id }}/cancel" onsubmit="return confirm('Emergency-cancel this blast? Active calls will be terminated.');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="actions"><button type="submit" class="danger">Emergency Cancel Blast</button></div>
+  </form>
+  {% endif %}
+</div>
+<div class="card">
+  <h2>Delivery status</h2>
+  <table>
+    <thead><tr><th>Status</th><th>Count</th></tr></thead>
+    <tbody>
+    {% for status, count in status_breakdown %}
+      <tr><td>{{ status }}</td><td>{{ count }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

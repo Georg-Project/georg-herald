@@ -401,7 +401,10 @@ class BlastOrchestrator:
         if normalized is None:
             raise ValueError("destination is not valid E.164-normalizable input")
         if channel == BlastChannel.VOICE:
-            answer_url = f"{self._settings.base_url}/webhooks/plivo/mpc/test/test"
+            answer_url = (
+                f"{self._settings.base_url}/webhooks/plivo/mpc/test/"
+                f"{audio_asset_id or 'none'}"
+            )
             result = await telephony.start_mpc_call(normalized, caller_id, answer_url)
             return result.call_uuid
         if not sms_body:

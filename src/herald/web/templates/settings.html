@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Church Settings — Herald{% endblock %}
+{% block content %}
+<h1>Church Settings</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+<form method="post" action="/settings">
+<div class="card">
+  <h2>General</h2>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label>Church name</label>
+  <input type="text" name="church_name" value="{{ church.church_name if church else '' }}" required>
+  <div class="row">
+    <div><label>Max recipients per blast</label>
+    <input type="number" name="max_recipients_per_blast" min="1" value="{{ church.max_recipients_per_blast if church else 500 }}"></div>
+    <div><label>Max spend per blast (USD)</label>
+    <input type="number" name="max_spend_usd_per_blast" min="0" step="0.01" value="{{ church.max_spend_usd_per_blast if church else 25.0 }}"></div>
+  </div>
+</div>
+<div class="card">
+  <h2>BYO Plivo credentials</h2>
+  <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
+  <label>Auth ID {% if plivo_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="text" name="plivo_auth_id" placeholder="{{ '(unchanged)' if plivo_configured else '' }}" autocomplete="off">
+  <label>Auth Token {% if plivo_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="password" name="plivo_auth_token" placeholder="{{ '(unchanged)' if plivo_configured else '' }}" autocomplete="new-password">
+</div>
+<div class="card">
+  <h2>Voice caller ID</h2>
+  <label>Default caller ID (E.164)</label>
+  <input type="tel" name="default_caller_id" placeholder="+1XXXXXXXXXX" value="">
+  <p class="muted">Attestation A: use a Plivo-owned DID you control. Attestation B: verify an external number you own via Plivo's Verified Caller ID OTP flow. Leave blank to keep the current number.</p>
+  {% if caller_id_masked %}<p>Current caller ID: <strong>{{ caller_id_masked }}</strong> ({{ attestation }})</p>{% endif %}
+  <div class="row">
+    <div>
+      <label>Start OTP verification for a number</label>
+      <input type="tel" name="verify_number" placeholder="+1XXXXXXXXXX">
+    </div>
+    <div>
+      <label>OTP code</label>
+      <input type="text" name="verify_otp" placeholder="123456">
+    </div>
+  </div>
+  {% if verification_id %}<input type="hidden" name="verification_id" value="{{ verification_id }}"><p class="muted">Verification in progress — enter the OTP you received.</p>{% endif %}
+  <div class="actions">
+    <button type="submit" name="action" value="initiate_caller_id" class="secondary">Initiate verification</button>
+    <button type="submit" name="action" value="verify_caller_id" class="secondary">Verify OTP</button>
+  </div>
+</div>
+<div class="card">
+  <h2>SMS</h2>
+  <label>SMS from number (E.164)</label>
+  <input type="tel" name="sms_from_number" placeholder="+1XXXXXXXXXX" value="">
+  {% if sms_from_masked %}<p>Current SMS number: <strong>{{ sms_from_masked }}</strong></p>{% endif %}
+  <p>A2P 10DLC readiness:
+    {% if ten_dlc_status == 'verified' %}<span class="badge ok">Verified</span>
+    {% elif ten_dlc_status == 'pending' %}<span class="badge warn">Pending</span>
+    {% else %}<span class="badge neutral">Unconfigured</span>{% endif %}
+  </p>
+  {% if ten_dlc_detail %}<p class="muted">{{ ten_dlc_detail }}</p>{% endif %}
+  <div class="actions">
+    <button type="submit" name="action" value="check_10dlc" class="secondary">Check 10DLC Readiness</button>
+  </div>
+</div>
+<div class="card">
+  <h2>Realm integration</h2>
+  <p><span class="badge neutral">Awaiting ACS Realm partner API credentials</span></p>
+  <p class="muted">Use the Realm CSV export in the Blast Composer until partner API access is provisioned.</p>
+</div>
+<div class="actions">
+  <button type="submit" name="action" value="save">Save settings</button>
+</div>
+</form>
+{% endblock %}
