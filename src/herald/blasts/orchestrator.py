@@ -343,7 +343,12 @@ class BlastOrchestrator:
                     elif recipient.status == RecipientStatus.CANCELLED:
                         # Emergency stop landed while Plivo was accepting the call:
                         # it is live but was never tracked, so tear it down now.
-                        await telephony.end_mpc(result.mpc_name)
+                        # A teardown failure must not flip the recipient to FAILED;
+                        # provider IDs are recorded so a later cancel can retry.
+                        try:
+                            await telephony.end_mpc(result.mpc_name)
+                        except Exception:
+                            pass
                 else:
                     body = format_sms_body(blast.sms_body or "")
                     status_url = (
@@ -427,11 +432,19 @@ class BlastOrchestrator:
             if recipient.status == RecipientStatus.QUEUED:
                 recipient.status = RecipientStatus.CANCELLED
                 cancelled += 1
-            elif recipient.status in (
-                RecipientStatus.DIALING,
-                RecipientStatus.ANSWERED,
-                RecipientStatus.VOICEMAIL_RESTARTED,
-            ) and recipient.mpc_name:
+            elif (
+                recipient.status
+                in (
+                    RecipientStatus.DIALING,
+                    RecipientStatus.ANSWERED,
+                    RecipientStatus.VOICEMAIL_RESTARTED,
+                    # Cancelled mid-send with a live call whose teardown failed or
+                    # raced the first stop; provider IDs let us retry.
+                    RecipientStatus.CANCELLED,
+                    RecipientStatus.FAILED,
+                )
+                and recipient.mpc_name
+            ):
                 active_mpcs.add(recipient.mpc_name)
         for mpc_name in active_mpcs:
             await telephony.end_mpc(mpc_name)
