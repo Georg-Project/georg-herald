@@ -29,8 +29,10 @@ def run_migrations(settings: HeraldSettings) -> None:
     """Bring the database to alembic head so the migration ledger stays authoritative."""
     config = Config()
     script_location = Path(__file__).parents[1] / "db" / "alembic"
-    config.set_main_option("script_location", str(script_location))
-    config.set_main_option("sqlalchemy.url", settings.database_url)
+    # Alembic config values go through ConfigParser interpolation, so literal
+    # percent signs (e.g. URL-encoded passwords in the database URL) must be escaped.
+    config.set_main_option("script_location", str(script_location).replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
     command.upgrade(config, "head")
 
 
