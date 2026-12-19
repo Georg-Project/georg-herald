@@ -591,7 +591,9 @@ def create_ui_router(
             return Response(status_code=403, content="entitlement suspended: read-only mode")
         if file is None or not file.filename:
             return redirect("/audio")
-        content = await file.read()
+        # Bounded read: never allocate more than the service cap plus one byte,
+        # so oversized uploads are rejected without buffering them in memory.
+        content = await file.read(audio_service.max_bytes + 1)
         try:
             with session_factory() as session:
                 audio_service.save(
