@@ -1,0 +1,44 @@
+# ADR 0001: Plivo MPC voice and SMS channels
+
+## Status
+
+Accepted — 2026-12-19
+
+## Context
+
+Churches need reliable voice broadcast delivery to both live answers and voicemail. Native answering-machine detection generally waits for enough audio to classify the far end, which creates an awkward delay for live humans and may incur an add-on charge. Plivo US outbound voice is approximately $0.0115/min before carrier or feature-specific charges, so an additional AMD fee materially affects cost-sensitive church broadcasts.
+
+SMS is also required in V1. US application-to-person SMS has regulatory registration requirements and per-segment carrier costs. Sender identity affects answer rates, spam labeling, and onboarding friction.
+
+## Decision
+
+### Voice delivery
+
+Use Plivo Multiparty Call (MPC) as the primary voice engine. Calls are created with `stay_alone=true`; Herald subscribes to `participant-speak-events` and handles `ParticipantSpeakStart`/`ParticipantSpeakStop`. If the far side begins speaking inside the configured early window (default 20 seconds), Herald restarts the announcement audio, capped by `mpc_max_restarts` (default 3). This uses MPC timing as a practical voicemail restart mechanism with zero additional live-human delay and no dedicated AMD add-on cost.
+
+Native AMD remains a fallback behind the same telephony interface. It may be preferable for providers or regions where MPC events are unavailable, but it is not the default because classification delay can cause a live recipient to hear silence or a clipped greeting.
+
+### Caller ID and STIR/SHAKEN
+
+Herald supports two caller-ID onboarding paths:
+
+1. **Plivo-rented DID.** Plivo controls the number and can sign calls with Attestation A. This is the cleanest deliverability path but requires the church to use a new caller ID.
+2. **Verified Caller ID OTP on the church's existing US number.** The church verifies ownership through Plivo OTP and keeps a familiar caller ID. This normally receives Attestation B rather than full Attestation A. Herald paces calls (`HERALD_DEFAULT_CPS`, default 2.0) and exposes conservative sending guidance because high-volume traffic from a less-strongly attested number is more vulnerable to spam flagging.
+
+The selected mode is stored as `caller_id_attestation` (`plivo_did`, `verified_external`, or `unknown`) so the UI can explain the tradeoff and enforce appropriate warnings.
+
+### SMS
+
+Use Plivo SMS in V1. Before confirmation, Herald estimates GSM-7 versus UCS-2 encoding, segment count, and approximate cost. Planning assumes roughly $0.011–$0.012 per segment including carrier surcharges, but actual provider pricing is reconciled where available. SMS `STOP` and `UNSTOP` callbacks are mirrored into the shared channel-aware DNC list. The UI gates US A2P sending on 10DLC readiness rather than treating an unregistered sender as production-ready.
+
+### Provider seam
+
+All telephony access goes through `TelephonyProvider`: MPC lifecycle, audio playback control, SMS, caller-ID verification, 10DLC readiness, and webhook signature validation. V1's production implementation is BYO Plivo. The seam intentionally leaves room for future external Georg-managed Plivo sub-accounts without changing blast, DNC, or UI logic.
+
+## Consequences
+
+- MPC event handling becomes core voice logic and must be tested carefully.
+- Voicemail restart behavior is heuristic; early-window and restart caps limit repeated or late audio restarts.
+- Churches must choose between strongest attestation with a Plivo DID and familiarity with a verified existing number.
+- SMS cost remains an estimate until provider billing data is reconciled.
+- Provider-specific types and credentials must not leak outside the telephony adapter.
