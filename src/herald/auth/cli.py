@@ -3,25 +3,41 @@
 Usage::
 
     python -m herald.auth.cli create-admin --email admin@example.org
-    python -m herald.auth.cli create-admin --email admin@example.org --password ...
+
+The password is read interactively (or from the ``HERALD_ADMIN_PASSWORD``
+environment variable for scripted recovery) — never as a command-line
+argument, which would expose it in process listings and shell history.
 """
 
 import argparse
 import getpass
+import os
 import sys
+from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import select
 
 from herald.auth.passwords import hash_password
 from herald.config import HeraldSettings
-from herald.db.models import Base, User, UserRole
+from herald.db.models import User, UserRole
 from herald.db.session import create_database_engine, create_session_factory
+
+
+def run_migrations(settings: HeraldSettings) -> None:
+    """Bring the database to alembic head so the migration ledger stays authoritative."""
+    config = Config()
+    script_location = Path(__file__).parents[1] / "db" / "alembic"
+    config.set_main_option("script_location", str(script_location))
+    config.set_main_option("sqlalchemy.url", settings.database_url)
+    command.upgrade(config, "head")
 
 
 def create_admin(email: str, password: str, settings: HeraldSettings) -> str:
     """Create or reactivate a local admin user; returns a status message."""
+    run_migrations(settings)
     engine = create_database_engine(settings)
-    Base.metadata.create_all(engine)
     factory = create_session_factory(engine)
     with factory() as session:
         existing = session.execute(select(User).where(User.email == email)).scalar_one_or_none()
@@ -47,11 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     create = sub.add_parser("create-admin", help="Create or reset a local admin user")
     create.add_argument("--email", required=True)
-    create.add_argument("--password", default=None, help="omit for interactive prompt")
     args = parser.parse_args(argv)
 
     if args.command == "create-admin":
-        password = args.password
+        password = os.environ.get("HERALD_ADMIN_PASSWORD")
         if password is None:
             password = getpass.getpass("Password: ")
             confirm = getpass.getpass("Confirm password: ")

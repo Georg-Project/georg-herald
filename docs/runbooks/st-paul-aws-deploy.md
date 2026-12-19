@@ -53,11 +53,13 @@ Required edits in `.env.prod`:
 - Leave every `HERALD_PLATFORM_*` variable commented out for standalone
   operation.
 
-Launch:
+Launch (note `--env-file`: Compose only reads `.env` for variable substitution
+by default, so the file must be passed explicitly or `HERALD_DOMAIN` will be
+empty and TLS issuance will fail):
 
 ```bash
-docker compose -f docker-compose.prod.yml up -d
-docker compose -f docker-compose.prod.yml logs -f   # verify TLS issuance
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
+docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f   # verify TLS issuance
 ```
 
 Verify `https://herald.stpaulaustin.org/healthz` returns
@@ -66,7 +68,7 @@ Verify `https://herald.stpaulaustin.org/healthz` returns
 ## 5. Bootstrap the first admin (break-glass CLI)
 
 ```bash
-docker compose -f docker-compose.prod.yml exec herald \
+docker compose --env-file .env.prod -f docker-compose.prod.yml exec herald \
   python -m herald.auth.cli create-admin --email office@stpaulaustin.org
 ```
 
@@ -120,19 +122,19 @@ Herald keeps everything in `./data` (SQLite WAL database plus uploaded audio).
 Nightly cron on the host:
 
 ```cron
-0 3 * * * cd /home/ubuntu/georg-herald/deploy && sqlite3 data/herald.db ".backup 'data/backups/herald-$(date +\%Y\%m\%d).db'" && ls -1t data/backups/herald-*.db | tail -n +15 | xargs -r rm
+0 3 * * * cd /home/ubuntu/georg-herald/deploy && mkdir -p data/backups && sqlite3 data/herald.db ".backup 'data/backups/herald-$(date +\%Y\%m\%d).db'" && ls -1t data/backups/herald-*.db | tail -n +15 | xargs -r rm
 ```
 
 Use `sqlite3 .backup` (not a raw file copy) so the snapshot is consistent with
 WAL. Copy backups off-host weekly (e.g. `scp` or S3 sync).
 
 Restore: stop the stack, replace `data/herald.db` with the backup, remove any
-stale `herald.db-wal`/`herald.db-shm`, and `docker compose ... up -d`.
+stale `herald.db-wal`/`herald.db-shm`, and `docker compose --env-file .env.prod -f docker-compose.prod.yml up -d`.
 
 ## 10. Operations notes
 
-- Updates: `git pull`, then `docker compose -f docker-compose.prod.yml up -d --build`.
-- Logs: `docker compose -f docker-compose.prod.yml logs herald` — Herald never
+- Updates: `git pull`, then `docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build`.
+- Logs: `docker compose --env-file .env.prod -f docker-compose.prod.yml logs herald` — Herald never
   logs raw phone numbers, credentials, or webhook secrets.
 - Platform outage: nothing changes — this deployment is standalone; local
   admin sign-in is unaffected.
