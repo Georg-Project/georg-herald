@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import time
@@ -345,10 +346,8 @@ class BlastOrchestrator:
                         # it is live but was never tracked, so tear it down now.
                         # A teardown failure must not flip the recipient to FAILED;
                         # provider IDs are recorded so a later cancel can retry.
-                        try:
+                        with contextlib.suppress(Exception):
                             await telephony.end_mpc(result.mpc_name)
-                        except Exception:
-                            pass
                 else:
                     body = format_sms_body(blast.sms_body or "")
                     status_url = (
