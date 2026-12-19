@@ -65,9 +65,13 @@ class CsvRowError:
 
 
 def _rows_from_text(text: str) -> tuple[list[str], list[dict[str, str]]]:
-    reader = csv.DictReader(io.StringIO(text))
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     fieldnames = list(reader.fieldnames or [])
-    return fieldnames, list(reader)
+    rows = [
+        {key: (value if value is not None else "") for key, value in row.items()}
+        for row in reader
+    ]
+    return fieldnames, rows
 
 
 class RealmCsvProvider:
