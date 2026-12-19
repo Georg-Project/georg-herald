@@ -446,7 +446,10 @@ class BlastOrchestrator:
             ):
                 active_mpcs.add(recipient.mpc_name)
         for mpc_name in active_mpcs:
-            await telephony.end_mpc(mpc_name)
+            # A teardown failure (e.g. Plivo 404 for an already-ended room) must
+            # not skip teardown of the remaining live calls.
+            with contextlib.suppress(Exception):
+                await telephony.end_mpc(mpc_name)
         session.flush()
         return cancelled
 
