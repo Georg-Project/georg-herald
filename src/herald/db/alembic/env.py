@@ -1,3 +1,4 @@
+import os
 from logging.config import fileConfig
 from pathlib import Path
 
@@ -13,15 +14,19 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def database_url() -> str:
+    return os.environ.get("HERALD_DATABASE_URL") or config.get_main_option("sqlalchemy.url", "")
+
+
 def ensure_sqlite_parent() -> None:
-    url = config.get_main_option("sqlalchemy.url")
+    url = database_url()
     if url and url.startswith("sqlite:///") and ":memory:" not in url:
         Path(url.removeprefix("sqlite:///")).expanduser().parent.mkdir(parents=True, exist_ok=True)
 
 
 def run_migrations_offline() -> None:
     context.configure(
-        url=config.get_main_option("sqlalchemy.url"),
+        url=database_url(),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -33,6 +38,7 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     ensure_sqlite_parent()
     configuration = config.get_section(config.config_ini_section, {})
+    configuration["sqlalchemy.url"] = database_url()
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
