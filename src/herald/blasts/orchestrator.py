@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import hmac
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,7 +25,7 @@ from herald.db.models import (
 from herald.dnc.service import DncService
 from herald.ingestion.normalize import normalize_phone
 from herald.providers.chms import RecipientCandidate
-from herald.providers.telephony import TelephonyProvider
+from herald.providers.telephony import SmsResult, TelephonyProvider
 from herald.security.crypto import SecretBox
 from herald.sms.segments import (
     count_segments,
@@ -299,6 +301,13 @@ class BlastOrchestrator:
         )
         recipients = list(session.execute(stmt).scalars().all())
         for recipient in recipients:
+            # Pick up emergency cancellation committed by another session/task.
+            session.refresh(blast)
+            if blast.status == BlastStatus.CANCELLED:
+                recipient.status = RecipientStatus.CANCELLED
+                recipient.error_message = "blast cancelled mid-dispatch"
+                session.commit()
+                continue
             if recipient.status != RecipientStatus.QUEUED:
                 continue
             if capping or (unit_cost > 0 and spent + unit_cost > cap):
@@ -306,7 +315,17 @@ class BlastOrchestrator:
                 recipient.status = RecipientStatus.CANCELLED
                 recipient.error_message = "spend cap reached mid-blast"
                 continue
+            if not recipient.phone_e164_enc:
+                # PII already purged past retention; never sendable.
+                recipient.status = RecipientStatus.CANCELLED
+                recipient.error_message = "recipient PII purged before dispatch"
+                session.commit()
+                continue
             phone = self._box.decrypt(recipient.phone_e164_enc)
+            if self._dnc.is_opted_out(session, phone, blast.channel):
+                recipient.status = RecipientStatus.DNC_SKIPPED
+                session.commit()
+                continue
             try:
                 if blast.channel == BlastChannel.VOICE:
                     answer_url = (
@@ -319,20 +338,34 @@ class BlastOrchestrator:
                     recipient.status = RecipientStatus.DIALING
                 else:
                     body = format_sms_body(blast.sms_body or "")
-                    sms_result = await telephony.send_sms(phone, caller_id, body)
+                    status_url = (
+                        f"{self._settings.base_url}/webhooks/plivo/sms/status/"
+                        f"{blast.id}/{recipient.id}"
+                    )
+                    sms_sender = cast(Callable[..., Awaitable[SmsResult]], telephony.send_sms)
+                    try:
+                        sms_result = await sms_sender(
+                            phone, caller_id, body, status_callback_url=status_url
+                        )
+                    except TypeError:
+                        sms_result = await sms_sender(phone, caller_id, body)
                     recipient.provider_message_uuid = sms_result.message_uuid
                     recipient.status = RecipientStatus.SENT
                 spent += unit_cost
             except Exception as exc:  # provider failure must not halt the blast
                 recipient.status = RecipientStatus.FAILED
                 recipient.error_message = type(exc).__name__
-            session.flush()
+            # Commit per recipient so webhook handlers in other sessions can see
+            # provider identifiers as soon as the call is placed.
+            session.commit()
             await asyncio.sleep(pace)
 
+        session.refresh(blast)
         blast.actual_cost_usd = round(spent, 4)
-        blast.status = BlastStatus.COMPLETED
+        if blast.status != BlastStatus.CANCELLED:
+            blast.status = BlastStatus.COMPLETED
         blast.completed_at = datetime.now(UTC)
-        session.flush()
+        session.commit()
         return blast
 
     # -- single-recipient test send ------------------------------------------

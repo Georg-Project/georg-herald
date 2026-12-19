@@ -368,3 +368,39 @@ def test_inbound_bad_signature(env) -> None:
         headers={"X-Plivo-Signature-V3": "wrong"},
     )
     assert response.status_code == 403
+
+
+def test_webhooks_reject_all_when_auth_token_empty(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient as TC
+
+    settings = HeraldSettings(
+        database_url=f"sqlite:///{tmp_path}/t2.db",
+        data_dir=tmp_path / "data",
+        secret_key="test-secret",
+        base_url="https://herald.test",
+    )
+    engine = create_database_engine(settings)
+    from herald.db.models import Base
+
+    Base.metadata.create_all(engine)
+    factory = create_session_factory(engine)
+    telephony = TrackingTelephony()
+    dnc = DncService(settings.secret_key)
+    router = create_webhooks_router(
+        session_factory=factory,
+        settings=settings,
+        telephony=telephony,
+        dnc_service=dnc,
+        plivo_auth_token="",  # unconfigured: must never trust webhooks
+    )
+    app = FastAPI()
+    app.include_router(router)
+    client = TC(app)
+    response = client.post(
+        "/webhooks/plivo/sms/inbound",
+        data={"From": PHONE1, "Text": "STOP"},
+        headers={"X-Plivo-Signature-V3": "valid"},
+    )
+    assert response.status_code == 403
+    engine.dispose()

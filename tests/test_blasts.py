@@ -13,6 +13,7 @@ from herald.config import HeraldSettings
 from herald.db.models import (
     AudioAsset,
     AudioSource,
+    Blast,
     BlastChannel,
     BlastRecipient,
     BlastStatus,
@@ -408,3 +409,99 @@ def test_purge_expired_recipients(env, audio_asset) -> None:
         assert len(dnc.list_entries(session)) == 1
         # idempotent
         assert orch.purge_expired_recipients(session, now=future) == 0
+
+
+async def test_dispatch_rechecks_dnc_added_after_draft(env, audio_asset) -> None:
+    settings, factory, orch = env
+    telephony = MockTelephonyProvider()
+    with factory() as session:
+        blast = orch.create_draft(
+            session,
+            "t",
+            BlastChannel.VOICE,
+            [candidate(PHONE1), candidate(PHONE2)],
+            CALLER,
+            audio_asset_id=audio_asset,
+        )
+        session.commit()
+        # opt-out lands after drafting but before confirmation
+        DncService(settings.secret_key).add_opt_out(
+            session, PHONE1, DncChannel.VOICE, DncSource.MANUAL
+        )
+        session.commit()
+        preview = orch.prepare_confirmation(session, blast.id)
+        await orch.confirm_and_start(session, blast.id, preview.confirmation_token, telephony)
+        assert len(telephony.calls) == 1
+        recipients = list(
+            session.execute(
+                select(BlastRecipient).where(BlastRecipient.blast_id == blast.id)
+            ).scalars()
+        )
+        statuses = sorted(r.status for r in recipients)
+        assert RecipientStatus.DNC_SKIPPED in statuses
+        assert RecipientStatus.DIALING in statuses
+
+
+async def test_dispatch_survives_purged_recipient(env, audio_asset) -> None:
+    settings, factory, orch = env
+    telephony = MockTelephonyProvider()
+    with factory() as session:
+        blast = orch.create_draft(
+            session,
+            "t",
+            BlastChannel.VOICE,
+            [candidate(PHONE1)],
+            CALLER,
+            audio_asset_id=audio_asset,
+        )
+        session.commit()
+        recipient = session.execute(
+            select(BlastRecipient).where(BlastRecipient.blast_id == blast.id)
+        ).scalar_one()
+        recipient.phone_e164_enc = b""
+        session.commit()
+        preview = orch.prepare_confirmation(session, blast.id)
+        result = await orch.confirm_and_start(
+            session, blast.id, preview.confirmation_token, telephony
+        )
+        assert not telephony.calls
+        session.refresh(recipient)
+        assert recipient.status == RecipientStatus.CANCELLED
+        assert result.status == BlastStatus.COMPLETED
+
+
+async def test_emergency_cancel_stops_running_dispatch(env, audio_asset) -> None:
+    settings, factory, orch = env
+
+    class CancellingMock(MockTelephonyProvider):
+        def __init__(self, session, blast_id_holder):
+            super().__init__()
+            self._session = session
+            self._blast_id_holder = blast_id_holder
+
+        async def start_mpc_call(self, to_e164, caller_id, answer_url, stay_alone=True):
+            result = await super().start_mpc_call(to_e164, caller_id, answer_url, stay_alone)
+            blast = self._session.get(Blast, self._blast_id_holder[0])
+            blast.status = BlastStatus.CANCELLED
+            self._session.commit()
+            return result
+
+    with factory() as session:
+        blast = orch.create_draft(
+            session,
+            "t",
+            BlastChannel.VOICE,
+            [candidate(PHONE1), candidate(PHONE2), candidate(PHONE3)],
+            CALLER,
+            audio_asset_id=audio_asset,
+        )
+        session.commit()
+        holder = [blast.id]
+        telephony = CancellingMock(session, holder)
+        preview = orch.prepare_confirmation(session, blast.id)
+        # un-cancel for dispatch start; the mock cancels after the first call
+        result = await orch.confirm_and_start(
+            session, blast.id, preview.confirmation_token, telephony
+        )
+        assert len(telephony.calls) == 1
+        assert result.status == BlastStatus.CANCELLED

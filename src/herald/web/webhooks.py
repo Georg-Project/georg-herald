@@ -60,12 +60,22 @@ def create_webhooks_router(
     # conservative: unknown join time means no further voicemail restarts.
     mpc_states: dict[str, MpcCallState] = {}
 
-    def verify(request: Request, body: bytes, signature: str | None) -> bool:
+    def verify(
+        request: Request,
+        body: bytes,
+        signature: str | None,
+        params: dict[str, str] | None = None,
+    ) -> bool:
+        if not plivo_auth_token:
+            # No signing key configured: never trust inbound webhooks.
+            return False
         nonce = request.headers.get("x-plivo-signature-v3-nonce")
         url = str(request.url)
         checker = cast(Callable[..., bool], telephony.verify_webhook_signature)
         try:
-            return bool(checker(url, body, signature, plivo_auth_token, nonce=nonce))
+            return bool(
+                checker(url, body, signature, plivo_auth_token, nonce=nonce, params=params)
+            )
         except TypeError:
             return bool(checker(url, body, signature, plivo_auth_token))
 
@@ -85,11 +95,12 @@ def create_webhooks_router(
     @router.post("/webhooks/plivo/mpc/{blast_id}/{recipient_id}")
     async def mpc_event(blast_id: str, recipient_id: str, request: Request) -> Response:
         body = await request.body()
+        form = await request.form()
+        params = {str(k): str(v) for k, v in form.items()}
         signature = request.headers.get("x-plivo-signature-v3")
-        if not verify(request, body, signature):
+        if not verify(request, body, signature, params):
             return Response(status_code=403)
 
-        form = await request.form()
         event_name = str(form.get("Event") or form.get("event") or "")
         digit = form.get("Digits") or form.get("Digit")
         exit_cause = form.get("ExitCause") or form.get("HangupCause")
@@ -168,11 +179,12 @@ def create_webhooks_router(
     @router.post("/webhooks/plivo/sms/status/{blast_id}/{recipient_id}")
     async def sms_status(blast_id: str, recipient_id: str, request: Request) -> Response:
         body = await request.body()
+        form = await request.form()
+        params = {str(k): str(v) for k, v in form.items()}
         signature = request.headers.get("x-plivo-signature-v3")
-        if not verify(request, body, signature):
+        if not verify(request, body, signature, params):
             return Response(status_code=403)
 
-        form = await request.form()
         status_text = str(form.get("Status") or "").lower()
         billed = form.get("TotalCost") or form.get("billed_amount")
 
@@ -195,11 +207,12 @@ def create_webhooks_router(
     @router.post("/webhooks/plivo/sms/inbound")
     async def sms_inbound(request: Request) -> Response:
         body = await request.body()
+        form = await request.form()
+        params = {str(k): str(v) for k, v in form.items()}
         signature = request.headers.get("x-plivo-signature-v3")
-        if not verify(request, body, signature):
+        if not verify(request, body, signature, params):
             return Response(status_code=403)
 
-        form = await request.form()
         from_number = str(form.get("From") or "")
         text = str(form.get("Text") or "")
         classification = classify_inbound_sms(text)
