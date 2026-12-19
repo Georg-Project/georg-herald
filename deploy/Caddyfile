@@ -1,0 +1,26 @@
+# Caddy reverse proxy for Herald. Automatic Let's Encrypt TLS for {$HERALD_DOMAIN}.
+{$HERALD_DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy herald:8000
+
+	# 25 MB upload body limit for audio files.
+	request_body {
+		max_size 25MB
+	}
+
+	header {
+		# Security headers
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+		-Server
+	}
+
+	log {
+		output file /data/access.log
+		format json
+	}
+}

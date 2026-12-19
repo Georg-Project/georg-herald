@@ -1,0 +1,3 @@
+# Never commit the live production secret file.
+.env.prod
+data/
