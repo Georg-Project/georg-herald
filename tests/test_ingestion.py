@@ -226,3 +226,58 @@ class TestRealmApi:
         assert b"secret" not in enc
         restored = RealmApiConfig.deserialize(box, enc)
         assert restored == config
+
+
+class TestCsvEdgeCases:
+    def test_realm_csv_with_bom(self) -> None:
+        bom_csv = "\ufeff" + REALM_CSV
+        provider = RealmCsvProvider(bom_csv)
+        assert provider.is_configured()
+        candidates, _errors = provider.parse_rows()
+        assert len(candidates) == 2
+
+    @pytest.mark.asyncio
+    async def test_generic_csv_with_bom_phone_first(self) -> None:
+        bom_csv = "\ufeffphone,name\n202-555-0141,John\n"
+        provider = GenericCsvProvider(bom_csv, phone_column="phone", name_column="name")
+        assert provider.is_configured()
+        recipients = await provider.fetch_recipients()
+        assert len(recipients) == 1
+
+    @pytest.mark.asyncio
+    async def test_generic_csv_short_rows_do_not_abort(self) -> None:
+        csv_text = "phone,name\n202-555-0141\n202-555-0147,Mary\n"
+        provider = GenericCsvProvider(csv_text, phone_column="phone", name_column="name")
+        recipients = await provider.fetch_recipients()
+        assert len(recipients) == 2
+        assert recipients[0].display_name is None
+        assert recipients[1].display_name == "Mary"
+
+    def test_realm_csv_short_rows_do_not_abort(self) -> None:
+        csv_text = (
+            "First Name,Last Name,Mobile Phone\n"
+            "John,Smith,202-555-0141\n"
+            "Mary\n"
+        )
+        provider = RealmCsvProvider(csv_text, filter_mode=PhoneFilterMode.MOBILE_ONLY)
+        candidates, errors = provider.parse_rows()
+        assert len(candidates) == 1
+        assert len(errors) == 1
+
+
+class TestPastedCrlf:
+    def test_crlf_paste_names_not_truncated(self) -> None:
+        text = "John Smith 202-555-0141\r\nMary Jones 202-555-0147\r\n"
+        results = extract_from_text(text)
+        assert len(results) == 2
+        names = sorted(r.display_name or "" for r in results)
+        assert "John Smith" in names[0] or "John Smith" in names[1]
+        assert any("Mary Jones" in n for n in names)
+
+    def test_crlf_matches_lf_extraction(self) -> None:
+        lf = "John Smith 202-555-0141\nMary Jones 202-555-0147\n"
+        crlf = lf.replace("\n", "\r\n")
+        lf_results = extract_from_text(lf)
+        crlf_results = extract_from_text(crlf)
+        assert [r.display_name for r in lf_results] == [r.display_name for r in crlf_results]
+        assert [r.phone_raw for r in lf_results] == [r.phone_raw for r in crlf_results]

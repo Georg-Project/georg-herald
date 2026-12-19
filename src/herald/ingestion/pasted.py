@@ -39,9 +39,9 @@ def extract_from_text(text: str, default_region: str = "US") -> list[RecipientCa
     lines = text.splitlines()
     offsets: list[int] = []
     pos = 0
-    for line in lines:
+    for line_with_end in text.splitlines(keepends=True):
         offsets.append(pos)
-        pos += len(line) + 1
+        pos += len(line_with_end)
 
     for match in phonenumbers.PhoneNumberMatcher(
         text, default_region, leniency=phonenumbers.Leniency.POSSIBLE
