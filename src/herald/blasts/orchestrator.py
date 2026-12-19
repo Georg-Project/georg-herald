@@ -333,9 +333,13 @@ class BlastOrchestrator:
                         f"{blast.id}/{recipient.id}"
                     )
                     result = await telephony.start_mpc_call(phone, caller_id, answer_url)
+                    session.refresh(recipient)
                     recipient.provider_call_uuid = result.call_uuid
                     recipient.mpc_name = result.mpc_name
-                    recipient.status = RecipientStatus.DIALING
+                    # A fast webhook may already have marked this recipient;
+                    # only advance recipients the callbacks haven't touched.
+                    if recipient.status == RecipientStatus.QUEUED:
+                        recipient.status = RecipientStatus.DIALING
                 else:
                     body = format_sms_body(blast.sms_body or "")
                     status_url = (
@@ -349,8 +353,12 @@ class BlastOrchestrator:
                         )
                     except TypeError:
                         sms_result = await sms_sender(phone, caller_id, body)
+                    session.refresh(recipient)
                     recipient.provider_message_uuid = sms_result.message_uuid
-                    recipient.status = RecipientStatus.SENT
+                    # A delivery/failure callback may already have committed the
+                    # final outcome; never overwrite it with the interim SENT.
+                    if recipient.status == RecipientStatus.QUEUED:
+                        recipient.status = RecipientStatus.SENT
                 spent += unit_cost
             except Exception as exc:  # provider failure must not halt the blast
                 recipient.status = RecipientStatus.FAILED
