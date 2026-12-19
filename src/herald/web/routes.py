@@ -263,6 +263,7 @@ def create_ui_router(
             max_age=SESSION_MAX_AGE_SECONDS,
             httponly=True,
             samesite="lax",
+            secure=settings.base_url.startswith("https://"),
         )
         return response
 
@@ -317,7 +318,13 @@ def create_ui_router(
         url = build_authorization_url(
             settings, entry, discovery["authorization_endpoint"], redirect_uri
         )
-        return redirect(url)
+        response = redirect(url)
+        # Bind the flow to the initiating browser so a callback replayed in a
+        # different browser (login CSRF) is rejected.
+        response.set_cookie(
+            "herald_oidc_state", entry.state, httponly=True, samesite="lax", max_age=600
+        )
+        return response
 
     @router.get("/auth/oidc/callback")
     async def oidc_callback(
@@ -325,6 +332,8 @@ def create_ui_router(
     ) -> Response:
         if not oidc_enabled():
             return Response(status_code=404)
+        if request.cookies.get("herald_oidc_state") != state or not state:
+            return Response(status_code=401, content="OIDC state mismatch")
         try:
             entry = oidc_state_store.consume(state)  # type: ignore[union-attr]
             discovery = await oidc_discovery()
@@ -377,7 +386,9 @@ def create_ui_router(
             max_age=SESSION_MAX_AGE_SECONDS,
             httponly=True,
             samesite="lax",
+            secure=settings.base_url.startswith("https://"),
         )
+        response.delete_cookie("herald_oidc_state")
         return response
 
     # -- dashboard -----------------------------------------------------------
