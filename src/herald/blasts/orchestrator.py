@@ -340,6 +340,10 @@ class BlastOrchestrator:
                     # only advance recipients the callbacks haven't touched.
                     if recipient.status == RecipientStatus.QUEUED:
                         recipient.status = RecipientStatus.DIALING
+                    elif recipient.status == RecipientStatus.CANCELLED:
+                        # Emergency stop landed while Plivo was accepting the call:
+                        # it is live but was never tracked, so tear it down now.
+                        await telephony.end_mpc(result.mpc_name)
                 else:
                     body = format_sms_body(blast.sms_body or "")
                     status_url = (
