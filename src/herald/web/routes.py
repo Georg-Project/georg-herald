@@ -51,10 +51,12 @@ from herald.db.models import (
     Blast,
     BlastChannel,
     BlastRecipient,
+    BlastStatus,
     CallerIdAttestation,
     ChurchSettings,
     DncChannel,
     DncSource,
+    RecipientStatus,
     Sms10DlcStatus,
     User,
     UserRole,
@@ -942,11 +944,29 @@ def create_ui_router(
             breakdown = sorted(
                 ((status.value, count) for status, count in rows), key=lambda x: x[0]
             )
+            active_states = {
+                RecipientStatus.DIALING,
+                RecipientStatus.ANSWERED,
+                RecipientStatus.VOICEMAIL_RESTARTED,
+            }
+            has_active_calls = any(status in active_states and count for status, count in rows)
             session.expunge_all()
+        cancellable = blast.status in (
+            BlastStatus.RUNNING,
+            BlastStatus.CONFIRMED,
+            BlastStatus.DRAFT,
+        ) or has_active_calls
         return templates.TemplateResponse(
             request,
             "blast_detail.html",
-            context(request, user, blast=blast, status_breakdown=breakdown, flash=None),
+            context(
+                request,
+                user,
+                blast=blast,
+                status_breakdown=breakdown,
+                cancellable=cancellable,
+                flash=None,
+            ),
         )
 
     @router.post("/blasts/{blast_id}/cancel")

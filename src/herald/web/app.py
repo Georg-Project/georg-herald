@@ -202,11 +202,11 @@ def create_app(
         async def purge_loop() -> None:
             # Hourly cadence keeps expired recipient PII from outliving its
             # retention deadline while the process stays up.
+            import contextlib as _contextlib
+
             while not stop_purge.is_set():
-                try:
+                with _contextlib.suppress(_asyncio.TimeoutError):
                     await _asyncio.wait_for(stop_purge.wait(), timeout=3600.0)
-                except _asyncio.TimeoutError:
-                    pass
                 if stop_purge.is_set():
                     break
                 await _asyncio.to_thread(run_purge)

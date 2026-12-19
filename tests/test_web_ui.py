@@ -478,7 +478,10 @@ def test_voice_blast_full_flow(env) -> None:
     assert detail.status_code == 200
     assert "completed" in detail.text
     assert PHONE1 not in detail.text
-    assert "Emergency Cancel Blast" not in detail.text  # already completed
+    # Recipients are still in live-call states (mock webhooks never advance
+    # them), so the emergency cancel stays available even though dispatch
+    # finished and the blast row reads "completed".
+    assert "Emergency Cancel Blast" in detail.text
 
     # Emergency cancel still processes without error on a finished blast.
     response = client.post(
