@@ -4,7 +4,8 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       HERALD_DATABASE_URL: sqlite:////app/data/herald.db
       HERALD_DATA_DIR: /app/data
