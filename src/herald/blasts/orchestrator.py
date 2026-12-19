@@ -157,6 +157,7 @@ class BlastOrchestrator:
             status=BlastStatus.DRAFT,
             audio_asset_id=audio_asset_id if channel == BlastChannel.VOICE else None,
             sms_body=sms_body if channel == BlastChannel.SMS else None,
+            sms_append_footer=append_opt_out_footer,
             caller_id=self._box.encrypt(caller_id),
             recipient_count=recipient_count,
             dnc_excluded_count=summary.dnc_excluded_count,
@@ -225,7 +226,7 @@ class BlastOrchestrator:
         if blast.channel == BlastChannel.VOICE and blast.audio_asset is not None:
             audio_duration = blast.audio_asset.duration_seconds
         elif blast.channel == BlastChannel.SMS and blast.sms_body:
-            final_body = format_sms_body(blast.sms_body)
+            final_body = format_sms_body(blast.sms_body, blast.sms_append_footer)
             sms_segments = count_segments(final_body)
             sms_encoding = detect_encoding(final_body)
 
@@ -349,7 +350,9 @@ class BlastOrchestrator:
                         with contextlib.suppress(Exception):
                             await telephony.end_mpc(result.mpc_name)
                 else:
-                    body = format_sms_body(blast.sms_body or "")
+                    body = format_sms_body(
+                        blast.sms_body or "", blast.sms_append_footer
+                    )
                     status_url = (
                         f"{self._settings.base_url}/webhooks/plivo/sms/status/"
                         f"{blast.id}/{recipient.id}"
