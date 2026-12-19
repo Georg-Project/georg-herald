@@ -312,7 +312,9 @@ class BlastOrchestrator:
                 continue
             if recipient.status != RecipientStatus.QUEUED:
                 continue
-            if capping or (unit_cost > 0 and spent + unit_cost > cap):
+            # Epsilon tolerance: binary floating-point accumulation must not
+            # cancel the final recipient of an exactly-at-cap blast.
+            if capping or (unit_cost > 0 and spent + unit_cost > cap + 1e-9):
                 capping = True
                 recipient.status = RecipientStatus.CANCELLED
                 recipient.error_message = "spend cap reached mid-blast"
@@ -370,7 +372,7 @@ class BlastOrchestrator:
                     # final outcome; never overwrite it with the interim SENT.
                     if recipient.status == RecipientStatus.QUEUED:
                         recipient.status = RecipientStatus.SENT
-                spent += unit_cost
+                spent = round(spent + unit_cost, 9)
             except Exception as exc:  # provider failure must not halt the blast
                 recipient.status = RecipientStatus.FAILED
                 recipient.error_message = type(exc).__name__
