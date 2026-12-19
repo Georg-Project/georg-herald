@@ -780,6 +780,20 @@ def create_ui_router(
                     status_code=422,
                 )
             try:
+                # Church-configured caps tighten (never loosen) the startup caps.
+                church_recipient_cap = (
+                    church.max_recipients_per_blast if church is not None else None
+                )
+                if church_recipient_cap is not None and len(candidates) > church_recipient_cap:
+                    raise BlastCapExceededError(
+                        "candidate count exceeds church recipient cap",
+                        cap=float(church_recipient_cap),
+                        requested=float(len(candidates)),
+                        kind="recipients",
+                    )
+                church_spend_cap = (
+                    church.max_spend_usd_per_blast if church is not None else None
+                )
                 blast = orchestrator.create_draft(
                     session,
                     title or "Untitled blast",
@@ -789,6 +803,7 @@ def create_ui_router(
                     audio_asset_id=audio_asset_id if channel == BlastChannel.VOICE else None,
                     sms_body=sms_body if channel == BlastChannel.SMS else None,
                     append_opt_out_footer=append_footer,
+                    max_spend_usd=church_spend_cap,
                     created_by_id=user.id,
                 )
                 session.commit()
