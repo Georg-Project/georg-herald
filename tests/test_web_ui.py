@@ -69,7 +69,7 @@ def env(tmp_path: Path):
         database_url=f"sqlite:///{tmp_path}/test.db",
         data_dir=tmp_path / "data",
         secret_key=SECRET,
-        base_url="https://herald.test",
+        base_url="http://herald.test",
         default_cps=1000.0,
     )
     telephony = TrackingTelephony()
@@ -689,7 +689,7 @@ def suspended_env(tmp_path: Path):
         database_url=f"sqlite:///{tmp_path}/test.db",
         data_dir=tmp_path / "data",
         secret_key=SECRET,
-        base_url="https://herald.test",
+        base_url="http://herald.test",
         default_cps=1000.0,
     )
     telephony = TrackingTelephony()
