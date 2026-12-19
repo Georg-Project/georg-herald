@@ -21,7 +21,7 @@ from herald.auth.entitlements import EntitlementClient
 from herald.auth.platform_oidc import StateStore
 from herald.blasts.orchestrator import BlastOrchestrator
 from herald.config import HeraldSettings
-from herald.db.models import Base, ChurchSettings
+from herald.db.models import ChurchSettings
 from herald.db.session import create_database_engine, create_session_factory
 from herald.dnc.service import DncService
 from herald.providers.plivo import ByoPlivoProvider
@@ -158,8 +158,12 @@ def create_app(
     app_settings = settings or HeraldSettings()
 
     app_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    # Migrate (not create_all) so the alembic ledger stays authoritative and
+    # the break-glass CLI never tries to recreate existing tables.
+    from herald.auth.cli import run_migrations
+
+    run_migrations(app_settings)
     engine = create_database_engine(app_settings)
-    Base.metadata.create_all(engine)
     session_factory = create_session_factory(engine)
 
     orchestrator = BlastOrchestrator(app_settings)
