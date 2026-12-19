@@ -185,15 +185,39 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # PII TTL purge on startup; failures never block boot.
+        # PII TTL purge on startup and hourly thereafter; failures never block boot.
+        import asyncio as _asyncio
+
+        def run_purge() -> None:
+            try:
+                with session_factory() as session:
+                    orchestrator.purge_expired_recipients(session)
+                    session.commit()
+            except Exception:
+                pass
+
+        run_purge()
+        stop_purge = _asyncio.Event()
+
+        async def purge_loop() -> None:
+            # Hourly cadence keeps expired recipient PII from outliving its
+            # retention deadline while the process stays up.
+            while not stop_purge.is_set():
+                try:
+                    await _asyncio.wait_for(stop_purge.wait(), timeout=3600.0)
+                except _asyncio.TimeoutError:
+                    pass
+                if stop_purge.is_set():
+                    break
+                await _asyncio.to_thread(run_purge)
+
+        purge_task = _asyncio.create_task(purge_loop())
         try:
-            with session_factory() as session:
-                orchestrator.purge_expired_recipients(session)
-                session.commit()
-        except Exception:
-            pass
-        yield
-        engine.dispose()
+            yield
+        finally:
+            stop_purge.set()
+            purge_task.cancel()
+            engine.dispose()
 
     app = FastAPI(title="Herald", version=__version__, lifespan=lifespan)
     app.state.settings = app_settings
