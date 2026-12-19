@@ -125,13 +125,30 @@ def create_ui_router(
             raise PermissionError("insufficient role")
         return user
 
+    PRE_AUTH_COOKIE = "herald_preauth"
+
+    def ensure_preauth_cookie(request: Request, response: Response) -> str:
+        import secrets as _secrets
+
+        value = request.cookies.get(PRE_AUTH_COOKIE)
+        if not value:
+            value = _secrets.token_urlsafe(24)
+            response.set_cookie(
+                PRE_AUTH_COOKIE, value, httponly=True, samesite="lax", max_age=3600
+            )
+        return value
+
     def login_csrf_token(request: Request) -> str:
-        # Pre-auth CSRF token: signed value of a fixed purpose string, harmless
-        # because login only creates a session — it never mutates state.
-        return csrf_token_for("anonymous", settings.secret_key)
+        # Pre-auth CSRF token bound to a random per-browser cookie, so a login
+        # form rendered for one browser cannot be replayed from another.
+        value = request.cookies.get(PRE_AUTH_COOKIE) or "anonymous"
+        return csrf_token_for(f"preauth:{value}", settings.secret_key)
 
     def verify_csrf_or_403(request: Request, provided: str | None) -> None:
-        token = request.cookies.get(SESSION_COOKIE_NAME) or "anonymous"
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if token is None:
+            preauth = request.cookies.get(PRE_AUTH_COOKIE) or "anonymous"
+            token = f"preauth:{preauth}"
         expected = csrf_token_for(token, settings.secret_key)
         if not provided or not hmac.compare_digest(provided, expected):
             raise PermissionError("invalid or missing CSRF token")
@@ -170,7 +187,7 @@ def create_ui_router(
 
     @router.get("/login", response_class=HTMLResponse)
     def login_page(request: Request) -> HTMLResponse:
-        return templates.TemplateResponse(
+        response = templates.TemplateResponse(
             request,
             "login.html",
             {
@@ -183,6 +200,27 @@ def create_ui_router(
                 "flash": None,
             },
         )
+        if PRE_AUTH_COOKIE not in request.cookies:
+            # Set the cookie, then re-render the token bound to it.
+            value = ensure_preauth_cookie(request, response)
+            token = csrf_token_for(f"preauth:{value}", settings.secret_key)
+            response = templates.TemplateResponse(
+                request,
+                "login.html",
+                {
+                    "request": request,
+                    "user": None,
+                    "csrf_token": token,
+                    "platform_enabled": settings.platform_enabled,
+                    "error": None,
+                    "suspended_banner": False,
+                    "flash": None,
+                },
+            )
+            response.set_cookie(
+                PRE_AUTH_COOKIE, value, httponly=True, samesite="lax", max_age=3600
+            )
+        return response
 
     @router.post("/login")
     def login_submit(
