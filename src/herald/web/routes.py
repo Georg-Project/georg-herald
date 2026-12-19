@@ -430,7 +430,7 @@ def create_ui_router(
                 "attestation": church.caller_id_attestation.value if church else "unknown",
                 "ten_dlc_status": (church.sms_10dlc_status.value if church else "unconfigured"),
                 "ten_dlc_detail": None,
-                "verification_id": request.cookies.get("herald_cid_verification"),
+                "verification_id": request.cookies.get("herald_cid_verification"),  # vid|number
                 "error": None,
                 "flash": flash,
             }
@@ -491,20 +491,30 @@ def create_ui_router(
                 except Exception:
                     return redirect("/settings")
                 resp = redirect("/settings")
+                # Carry the number being verified through the OTP round trip;
+                # it is the admin's own input, scoped to a 15-minute HTTP-only cookie.
                 resp.set_cookie(
-                    "herald_cid_verification", result.verification_id, httponly=True, max_age=900
+                    "herald_cid_verification",
+                    f"{result.verification_id}|{number}",
+                    httponly=True,
+                    max_age=900,
                 )
                 return resp
 
             if action == "verify_caller_id":
-                vid = verification_id or request.cookies.get("herald_cid_verification") or ""
+                cookie_raw = verification_id or request.cookies.get("herald_cid_verification") or ""
+                vid, _, cookie_number = cookie_raw.partition("|")
                 if vid and verify_otp:
                     try:
                         ok = await telephony.verify_caller_id_otp(vid, verify_otp)
                     except Exception:
                         ok = False
                     if ok:
-                        number = normalize_phone(verify_number) if verify_number else None
+                        number = (
+                            normalize_phone(verify_number)
+                            if verify_number
+                            else (normalize_phone(cookie_number) if cookie_number else None)
+                        )
                         if number:
                             church.default_caller_id = box.encrypt(number)
                             church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
