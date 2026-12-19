@@ -1,0 +1,56 @@
+import secrets
+import warnings
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class HeraldSettings(BaseSettings):
+    """Runtime settings with safe standalone defaults."""
+
+    model_config = SettingsConfigDict(env_prefix="HERALD_", env_file=".env", extra="ignore")
+
+    database_url: str = "sqlite:///./data/herald.db"
+    data_dir: Path = Path("./data")
+    base_url: str = "http://localhost:8000"
+    secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
+    @model_validator(mode="after")
+    def warn_on_ephemeral_secret_key(self) -> "HeraldSettings":
+        # Pydantic does not expose whether a default_factory or env var supplied the value,
+        # so explicit configuration is recommended here whenever the app starts.
+        if not self.__pydantic_fields_set__.intersection({"secret_key"}):
+            warnings.warn(
+                "HERALD_SECRET_KEY is unset; using an ephemeral development key. "
+                "Encrypted data will not survive process restarts.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
+
+    max_recipients_per_blast: int = Field(default=500, ge=1)
+    max_spend_usd_per_blast: float = Field(default=25.0, ge=0)
+    default_cps: float = Field(default=2.0, gt=0)
+    recipient_retention_days: int = Field(default=14, ge=1)
+
+    mpc_restart_window_seconds: int = Field(default=20, ge=1)
+    mpc_max_restarts: int = Field(default=3, ge=0)
+
+    platform_oidc_issuer: str | None = None
+    platform_oidc_client_id: str | None = None
+    platform_oidc_client_secret: str | None = None
+    platform_org_id: str | None = None
+    platform_api_url: str | None = None
+
+    @property
+    def platform_enabled(self) -> bool:
+        return bool(
+            self.platform_oidc_issuer
+            and self.platform_oidc_client_id
+            and self.platform_org_id
+            and self.platform_api_url
+        )
+
+    @property
+    def mode(self) -> str:
+        return "platform" if self.platform_enabled else "standalone"

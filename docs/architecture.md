@@ -1,0 +1,68 @@
+# Herald V1 Architecture
+
+Herald is a self-contained church phone and SMS broadcast application. A church can run one instance for itself, connect its own Plivo account, import recipients, record or upload audio, estimate cost, enforce consent and do-not-contact controls, and send voice or SMS broadcasts.
+
+## System components
+
+### FastAPI application
+
+The application is a Python 3.12 FastAPI service with server-rendered Jinja2 administrative UI. It owns authentication, settings, recipient imports, audio management, blast composition/confirmation, webhook ingestion, status views, and DNC management. `/healthz` exposes boot status and whether the instance is operating in `standalone` or `platform` mode.
+
+### SQLite WAL database
+
+Each deployment is one isolated SQLite database per church. SQLite runs with `journal_mode=WAL` and `foreign_keys=ON`. Alembic migrations are the only schema-management mechanism. The database stores users, church/provider settings, audio metadata, DNC entries, blast definitions, recipient state, delivery state, caps, and purge deadlines. Database files and uploads live under the configured data directory and are excluded from git.
+
+### Audio pipeline
+
+Users upload audio or record it in the browser. Uploaded media is stored in the data directory, normalized when needed with ffmpeg, duration-probed, and represented as an `AudioAsset`. Plivo playback uses short-lived HMAC-signed HTTPS media URLs rather than public permanent object URLs. Raw media belongs to the church and remains local to the deployment.
+
+### Plivo MPC voice engine
+
+Voice delivery uses Plivo Multiparty Call (MPC) as the primary mechanism. Calls use `stay_alone=true` so the MPC remains alive while voicemail detection and restart decisions occur. `participant-speak-events` webhooks (`ParticipantSpeakStart` and `ParticipantSpeakStop`) give a timing signal that lets Herald restart audio within an early detection window when the recipient side begins speaking. The default policy is a 20-second early window and at most 3 restarts; both are configurable. Native answering-machine detection remains a fallback because it is simpler but introduces live-human delay and add-on cost.
+
+### Plivo SMS engine
+
+SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list.
+
+### ChMS ingestion
+
+Recipient import is isolated behind `ChMSProvider`. V1 supports pasted text, auto-detected Realm CSV exports, generic CSV, and a feature-flagged Realm API stub. Providers normalize names, raw phone strings, phone type, source, and external IDs. Normalization, validation, hashing, deduplication, DNC exclusion, and blast/UI behavior remain provider-independent.
+
+### Shared channel-aware DNC list
+
+DNC is shared across blasts and aware of `voice`, `sms`, or `all` channels. Entries are keyed by deterministic HMAC phone hash and store the E.164 number only encrypted. Sources include manual administrative action, voice DTMF opt-out, and SMS `STOP`. Reactivation through SMS `UNSTOP` or explicit admin action deactivates the exclusion while preserving an audit-friendly record.
+
+### Blast safety controls
+
+A blast is drafted, previewed, cost-estimated, and explicitly confirmed before execution. Controls include maximum recipients (default 500), maximum estimated spend per blast (default $25), configurable calls-per-second pacing (default 2.0), A2P readiness gates, DNC exclusion counts, duplicate handling, and per-recipient failure capture. Actual billed amounts are reconciled when provider callbacks expose them.
+
+## Standalone-first versus Georg Platform boundary
+
+Herald implements Georg `DEC-002`: standalone deployment is the default and must remain fully functional without external Georg services. Authentication defaults to local administrator-managed accounts. There are no required Platform variables, network calls, licensing checks, or hidden dependencies.
+
+Georg Platform integration is opt-in under `DEC-003`. When `HERALD_PLATFORM_OIDC_ISSUER`, `HERALD_PLATFORM_OIDC_CLIENT_ID`, `HERALD_PLATFORM_ORG_ID`, and `HERALD_PLATFORM_API_URL` are configured, administrators may use OIDC Authorization Code + PKCE. The configured `org_id` is pinned; tokens for another organization are rejected. Herald can query `GET /v1/orgs/{org_id}/entitlements/herald` fail-closed. Role mapping is limited to `admin`, `sender`, and `viewer`. RP-Initiated Logout ends the Platform session. A `suspended` entitlement means read-only access plus DNC export; it must not permit sending or destructive changes.
+
+Paid hosting orchestration, billing, metered spend caps, and Georg-managed Plivo sub-accounts remain external to this public AGPL repository. The telephony protocol is the seam that can later admit an externally managed provider implementation without coupling core blast logic to Platform.
+
+## PII minimization and data protection
+
+- Plivo credentials, Realm configuration, and phone numbers are encrypted at rest using Fernet keys derived from `HERALD_SECRET_KEY` with HKDF/SHA-256.
+- DNC matching and recipient deduplication use HMAC-SHA256 phone hashes so lookup values are deterministic but not reversible without the instance key.
+- Blast recipients have a configured retention TTL (default 14 days). After completion and `purge_recipients_after`, recipient rows are purged or minimized while aggregate blast metrics remain.
+- Logs must contain hashes or opaque identifiers, never raw phone numbers. Provider UUIDs may be logged for reconciliation.
+- Secrets are never committed. `.env` is ignored, and examples contain only placeholders.
+
+## Webhook security
+
+Plivo webhooks must be HTTPS. Every webhook is authenticated with Plivo `X-Plivo-Signature-V3` validation before state mutation. Media playback URLs use short-lived HMAC signatures and expire quickly. Webhook handlers are idempotent because provider retries are normal; state transitions key on provider call/message UUIDs.
+
+## Deployment topology
+
+The standard V1 deployment is one container serving HTTP internally, SQLite on a persistent local volume, and a reverse proxy such as Caddy or a Cloudflare Tunnel terminating public HTTPS. The same process serves the UI, provider webhooks, and signed audio URLs. Background sending can start in-process for V1, but execution state must be persisted before dispatch so restarts can resume or safely mark incomplete work.
+
+## Failure principles
+
+- Configuration is fail-closed for Platform entitlement and webhook validation.
+- Cost or recipient-cap uncertainty blocks confirmation rather than silently sending.
+- Provider errors are recorded per recipient without exposing phone numbers in logs.
+- Database migrations are transactional where SQLite permits and tested in CI.
