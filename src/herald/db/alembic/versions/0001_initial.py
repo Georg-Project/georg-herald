@@ -37,7 +37,7 @@ def upgrade() -> None:
         "church_settings",
         sa.Column("id", sa.String(length=36), primary_key=True),
         sa.Column("church_name", sa.String(length=255), nullable=False),
-        sa.Column("default_caller_id", sa.String(length=32), nullable=True),
+        sa.Column("default_caller_id", sa.LargeBinary(), nullable=True),
         sa.Column(
             "caller_id_attestation",
             sa.Enum(
@@ -49,7 +49,7 @@ def upgrade() -> None:
             ),
             nullable=False,
         ),
-        sa.Column("sms_from_number", sa.String(length=32), nullable=True),
+        sa.Column("sms_from_number", sa.LargeBinary(), nullable=True),
         sa.Column(
             "sms_10dlc_status",
             sa.Enum(
@@ -130,7 +130,7 @@ def upgrade() -> None:
             "audio_asset_id", sa.String(length=36), sa.ForeignKey("audio_assets.id"), nullable=True
         ),
         sa.Column("sms_body", sa.Text(), nullable=True),
-        sa.Column("caller_id", sa.String(length=32), nullable=True),
+        sa.Column("caller_id", sa.LargeBinary(), nullable=True),
         sa.Column("recipient_count", sa.Integer(), nullable=False),
         sa.Column("dnc_excluded_count", sa.Integer(), nullable=False),
         sa.Column("estimated_cost_usd", sa.Float(), nullable=True),

@@ -111,11 +111,11 @@ class ChurchSettings(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     church_name: Mapped[str] = mapped_column(String(255))
-    default_caller_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    default_caller_id: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     caller_id_attestation: Mapped[CallerIdAttestation] = mapped_column(
         Enum(CallerIdAttestation, native_enum=False), default=CallerIdAttestation.UNKNOWN
     )
-    sms_from_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    sms_from_number: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     sms_10dlc_status: Mapped[Sms10DlcStatus] = mapped_column(
         Enum(Sms10DlcStatus, native_enum=False), default=Sms10DlcStatus.UNCONFIGURED
     )
@@ -171,7 +171,7 @@ class Blast(Base):
     )
     audio_asset_id: Mapped[str | None] = mapped_column(ForeignKey("audio_assets.id"), nullable=True)
     sms_body: Mapped[str | None] = mapped_column(Text, nullable=True)
-    caller_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    caller_id: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     recipient_count: Mapped[int] = mapped_column(Integer, default=0)
     dnc_excluded_count: Mapped[int] = mapped_column(Integer, default=0)
     estimated_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
