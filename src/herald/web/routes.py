@@ -497,7 +497,9 @@ def create_ui_router(
                 # it is the admin's own input, scoped to a 15-minute HTTP-only cookie.
                 resp.set_cookie(
                     "herald_cid_verification",
-                    f"{result.verification_id}|{number}",
+                    # Number encrypted at rest even in browser storage; the
+                    # Fernet token is urlsafe base64, safe for cookie values.
+                    f"{result.verification_id}|{box.encrypt(number).decode()}",
                     httponly=True,
                     max_age=900,
                 )
@@ -505,13 +507,19 @@ def create_ui_router(
 
             if action == "verify_caller_id":
                 cookie_raw = verification_id or request.cookies.get("herald_cid_verification") or ""
-                vid, _, cookie_number = cookie_raw.partition("|")
+                vid, _, cookie_number_enc = cookie_raw.partition("|")
                 if vid and verify_otp:
                     try:
                         ok = await telephony.verify_caller_id_otp(vid, verify_otp)
                     except Exception:
                         ok = False
                     if ok:
+                        cookie_number: str | None = None
+                        if cookie_number_enc:
+                            try:
+                                cookie_number = box.decrypt(cookie_number_enc.encode())
+                            except Exception:
+                                cookie_number = None
                         number = (
                             normalize_phone(verify_number)
                             if verify_number
