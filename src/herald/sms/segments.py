@@ -50,7 +50,9 @@ def count_segments(body: str) -> int:
         if septets <= GSM7_SINGLE_LIMIT:
             return 1
         return math.ceil(septets / GSM7_MULTI_SEGMENT)
-    length = len(body)
+    # UCS-2 billing counts UTF-16 code units, not Unicode code points:
+    # characters outside the BMP (e.g. most emoji) consume two units each.
+    length = len(body.encode("utf-16-le")) // 2
     if length <= UCS2_SINGLE_LIMIT:
         return 1
     return math.ceil(length / UCS2_MULTI_SEGMENT)

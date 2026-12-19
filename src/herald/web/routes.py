@@ -1,0 +1,1115 @@
+"""Server-rendered web UI router: auth, dashboard, settings, audio, blasts, DNC.
+
+All state-changing POST routes validate a session-derived CSRF token. Raw phone
+numbers are masked in every rendered page; encrypted credentials are never echoed
+back into HTML.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated
+
+import httpx
+from fastapi import APIRouter, Form, Request, Response, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+from starlette.datastructures import UploadFile as StarletteUploadFile
+
+from herald.audio.service import AudioService, AudioValidationError, build_signed_media_url
+from herald.auth.entitlements import Entitlement, EntitlementClient
+from herald.auth.passwords import verify_password
+from herald.auth.platform_oidc import (
+    OIDCError,
+    StateStore,
+    build_authorization_url,
+    build_logout_url,
+    map_platform_role,
+    validate_id_token,
+)
+from herald.auth.sessions import (
+    SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECONDS,
+    decode_session,
+    encode_session,
+)
+from herald.blasts.orchestrator import (
+    BlastCapExceededError,
+    BlastOrchestrator,
+    BlastStateError,
+)
+from herald.config import HeraldSettings
+from herald.db.models import (
+    AudioAsset,
+    AudioSource,
+    Blast,
+    BlastChannel,
+    BlastRecipient,
+    BlastStatus,
+    CallerIdAttestation,
+    ChurchSettings,
+    DncChannel,
+    DncSource,
+    RecipientStatus,
+    Sms10DlcStatus,
+    User,
+    UserRole,
+)
+from herald.dnc.service import DncService
+from herald.ingestion.csv_import import GenericCsvProvider, PhoneFilterMode, RealmCsvProvider
+from herald.ingestion.normalize import normalize_phone
+from herald.ingestion.pasted import extract_from_text
+from herald.providers.chms import RecipientCandidate
+from herald.providers.telephony import TelephonyProvider
+from herald.security.crypto import SecretBox
+
+TEMPLATES_DIR = Path(__file__).parent / "templates"
+
+
+class RedirectToLoginError(Exception):
+    """Raised by UI auth dependencies when no valid session exists."""
+
+
+def csrf_token_for(session_token: str, secret_key: str) -> str:
+    """Derive a stateless CSRF token bound to the signed session cookie."""
+    return hmac.new(
+        secret_key.encode(), b"herald-csrf-v1" + session_token.encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def create_ui_router(
+    *,
+    session_factory: sessionmaker[Session],
+    settings: HeraldSettings,
+    telephony_resolver: Callable[[], TelephonyProvider],
+    orchestrator: BlastOrchestrator,
+    audio_service: AudioService,
+    dnc_service: DncService,
+    entitlement_client: EntitlementClient,
+    oidc_state_store: StateStore | None = None,
+) -> APIRouter:
+    router = APIRouter()
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    box = SecretBox(settings.secret_key)
+
+    # -- helpers ----------------------------------------------------------
+
+    def current_user(request: Request) -> User | None:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not token:
+            return None
+        user_id = decode_session(token, settings.secret_key)
+        if user_id is None:
+            return None
+        with session_factory() as session:
+            user = session.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
+            if user is None or not user.is_active:
+                return None
+            session.expunge(user)
+            return user
+
+    def require_user(request: Request) -> User:
+        user = current_user(request)
+        if user is None:
+            raise RedirectToLoginError()
+        return user
+
+    def require_role(request: Request, minimum: UserRole) -> User:
+        user = require_user(request)
+        order = {UserRole.VIEWER: 0, UserRole.SENDER: 1, UserRole.ADMIN: 2}
+        if order.get(user.role, -1) < order[minimum]:
+            raise PermissionError("insufficient role")
+        return user
+
+    PRE_AUTH_COOKIE = "herald_preauth"
+
+    def ensure_preauth_cookie(request: Request, response: Response) -> str:
+        import secrets as _secrets
+
+        value = request.cookies.get(PRE_AUTH_COOKIE)
+        if not value:
+            value = _secrets.token_urlsafe(24)
+            response.set_cookie(
+                PRE_AUTH_COOKIE, value, httponly=True, samesite="lax", max_age=3600
+            )
+        return value
+
+    def login_csrf_token(request: Request) -> str:
+        # Pre-auth CSRF token bound to a random per-browser cookie, so a login
+        # form rendered for one browser cannot be replayed from another.
+        value = request.cookies.get(PRE_AUTH_COOKIE) or "anonymous"
+        return csrf_token_for(f"preauth:{value}", settings.secret_key)
+
+    def verify_csrf_or_403(request: Request, provided: str | None) -> None:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if token is None:
+            preauth = request.cookies.get(PRE_AUTH_COOKIE) or "anonymous"
+            token = f"preauth:{preauth}"
+        expected = csrf_token_for(token, settings.secret_key)
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise PermissionError("invalid or missing CSRF token")
+
+    def entitlement() -> Entitlement:
+        return entitlement_client.current()
+
+    def context(request: Request, user: User | None, **extra: object) -> dict[str, object]:
+        token = request.cookies.get(SESSION_COOKIE_NAME) or "anonymous"
+        ent = entitlement()
+        base: dict[str, object] = {
+            "request": request,
+            "user": user,
+            "csrf_token": csrf_token_for(token, settings.secret_key),
+            "suspended_banner": ent.status.value == "suspended",
+            "can_write": ent.can_send_blasts,
+        }
+        base.update(extra)
+        return base
+
+    def redirect(url: str) -> RedirectResponse:
+        return RedirectResponse(url, status_code=303)
+
+    def get_church(session: Session) -> ChurchSettings | None:
+        return session.execute(select(ChurchSettings).limit(1)).scalars().first()
+
+    def decrypt_or_none(ciphertext: bytes | None) -> str | None:
+        if not ciphertext:
+            return None
+        try:
+            return box.decrypt(ciphertext)
+        except Exception:
+            return None
+
+    # -- auth --------------------------------------------------------------
+
+    @router.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request) -> HTMLResponse:
+        response = templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "request": request,
+                "user": None,
+                "csrf_token": login_csrf_token(request),
+                "platform_enabled": settings.platform_enabled,
+                "error": None,
+                "suspended_banner": False,
+                "flash": None,
+            },
+        )
+        if PRE_AUTH_COOKIE not in request.cookies:
+            # Set the cookie, then re-render the token bound to it.
+            value = ensure_preauth_cookie(request, response)
+            token = csrf_token_for(f"preauth:{value}", settings.secret_key)
+            response = templates.TemplateResponse(
+                request,
+                "login.html",
+                {
+                    "request": request,
+                    "user": None,
+                    "csrf_token": token,
+                    "platform_enabled": settings.platform_enabled,
+                    "error": None,
+                    "suspended_banner": False,
+                    "flash": None,
+                },
+            )
+            response.set_cookie(
+                PRE_AUTH_COOKIE, value, httponly=True, samesite="lax", max_age=3600
+            )
+        return response
+
+    @router.post("/login")
+    def login_submit(
+        request: Request,
+        email: Annotated[str, Form()] = "",
+        password: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        with session_factory() as session:
+            user = session.execute(select(User).where(User.email == email)).scalar_one_or_none()
+            if (
+                user is None
+                or not user.is_active
+                or user.password_hash is None
+                or not verify_password(password, user.password_hash)
+            ):
+                return templates.TemplateResponse(
+                    request,
+                    "login.html",
+                    {
+                        "request": request,
+                        "user": None,
+                        "csrf_token": login_csrf_token(request),
+                        "platform_enabled": settings.platform_enabled,
+                        "error": "Invalid email or password.",
+                        "suspended_banner": False,
+                        "flash": None,
+                    },
+                    status_code=401,
+                )
+            session_token = encode_session(user.id, settings.secret_key)
+        response = redirect("/")
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            session_token,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.base_url.startswith("https://"),
+        )
+        return response
+
+    @router.post("/logout")
+    async def logout(request: Request, csrf_token: Annotated[str, Form()] = "") -> Response:
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        user = current_user(request)
+        target = "/login"
+        # Platform mode: cascade to OIDC RP-Initiated Logout when the session
+        # came from the Platform (local-only users skip the round trip).
+        if settings.platform_enabled and user is not None and user.oidc_sub:
+            try:
+                discovery = await oidc_discovery()
+                end_session = discovery.get("end_session_endpoint")
+                if end_session:
+                    target = build_logout_url(
+                        end_session,
+                        post_logout_redirect_uri=f"{settings.base_url}/login",
+                    )
+            except httpx.HTTPError:
+                target = "/login"
+        response = redirect(target)
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return response
+
+    # -- OIDC (platform mode only) ------------------------------------------
+
+    def oidc_enabled() -> bool:
+        return settings.platform_enabled and oidc_state_store is not None
+
+    async def oidc_discovery() -> dict[str, str]:
+        url = f"{settings.platform_oidc_issuer}/.well-known/openid-configuration"
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            data = response.json()
+            return {k: str(v) for k, v in data.items() if isinstance(v, str)}
+
+    @router.get("/auth/oidc/login")
+    async def oidc_login(request: Request) -> Response:
+        if not oidc_enabled():
+            return Response(status_code=404)
+        try:
+            discovery = await oidc_discovery()
+        except httpx.HTTPError:
+            return Response(status_code=502, content="OIDC discovery failed")
+        entry = oidc_state_store.issue()  # type: ignore[union-attr]
+        redirect_uri = f"{settings.base_url}/auth/oidc/callback"
+        url = build_authorization_url(
+            settings, entry, discovery["authorization_endpoint"], redirect_uri
+        )
+        response = redirect(url)
+        # Bind the flow to the initiating browser so a callback replayed in a
+        # different browser (login CSRF) is rejected.
+        response.set_cookie(
+            "herald_oidc_state", entry.state, httponly=True, samesite="lax", max_age=600
+        )
+        return response
+
+    @router.get("/auth/oidc/callback")
+    async def oidc_callback(
+        request: Request, code: str = "", state: str = ""
+    ) -> Response:
+        if not oidc_enabled():
+            return Response(status_code=404)
+        if request.cookies.get("herald_oidc_state") != state or not state:
+            return Response(status_code=401, content="OIDC state mismatch")
+        try:
+            entry = oidc_state_store.consume(state)  # type: ignore[union-attr]
+            discovery = await oidc_discovery()
+            redirect_uri = f"{settings.base_url}/auth/oidc/callback"
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                token_response = await client.post(
+                    discovery["token_endpoint"],
+                    data={
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": redirect_uri,
+                        "client_id": settings.platform_oidc_client_id or "",
+                        "client_secret": settings.platform_oidc_client_secret or "",
+                        "code_verifier": entry.code_verifier,
+                    },
+                )
+                token_response.raise_for_status()
+                token_data = token_response.json()
+            from herald.auth.platform_oidc import JWKSCache
+
+            jwks = JWKSCache(jwks_uri=discovery["jwks_uri"])
+            claims = validate_id_token(
+                str(token_data["id_token"]), settings, jwks, expected_nonce=entry.nonce
+            )
+            role = map_platform_role(claims.get("platform_role") or claims.get("role"))
+        except (OIDCError, httpx.HTTPError, KeyError, ValueError):
+            return Response(status_code=401, content="OIDC authentication failed")
+
+        email = str(claims.get("email") or "")
+        sub = str(claims.get("sub") or "")
+        if not email or not sub:
+            return Response(status_code=401, content="OIDC claims incomplete")
+        with session_factory() as session:
+            user = session.execute(
+                select(User).where((User.oidc_sub == sub) | (User.email == email))
+            ).scalar_one_or_none()
+            if user is None:
+                user = User(email=email, oidc_sub=sub, role=role, is_active=True)
+                session.add(user)
+            else:
+                user.oidc_sub = sub
+                user.role = role
+            session.commit()
+            session.refresh(user)
+            session_token = encode_session(user.id, settings.secret_key)
+        response = redirect("/")
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            session_token,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.base_url.startswith("https://"),
+        )
+        response.delete_cookie("herald_oidc_state")
+        return response
+
+    # -- dashboard -----------------------------------------------------------
+
+    @router.get("/", response_class=HTMLResponse)
+    def dashboard(request: Request) -> Response:
+        user = current_user(request)
+        if user is None:
+            return redirect("/login")
+        with session_factory() as session:
+            blasts = list(
+                session.execute(
+                    select(Blast).order_by(Blast.created_at.desc()).limit(50)
+                ).scalars().all()
+            )
+            session.expunge_all()
+        return templates.TemplateResponse(
+            request,
+            "dashboard.html", context(request, user, blasts=blasts, flash=None)
+        )
+
+    # -- settings ------------------------------------------------------------
+
+    @router.get("/settings", response_class=HTMLResponse)
+    def settings_page(request: Request, flash: str | None = None) -> Response:
+        try:
+            user = require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        with session_factory() as session:
+            church = get_church(session)
+            data: dict[str, object] = {
+                "church": church,
+                "plivo_configured": bool(church and church.plivo_auth_id_enc),
+                "caller_id_masked": None,
+                "sms_from_masked": None,
+                "attestation": church.caller_id_attestation.value if church else "unknown",
+                "ten_dlc_status": (church.sms_10dlc_status.value if church else "unconfigured"),
+                "ten_dlc_detail": None,
+                "verification_id": request.cookies.get("herald_cid_verification"),  # vid|number
+                "error": None,
+                "flash": flash,
+            }
+            if church is not None:
+                caller = decrypt_or_none(church.default_caller_id)
+                if caller:
+                    data["caller_id_masked"] = DncService.mask_phone(caller)
+                sms_from = decrypt_or_none(church.sms_from_number)
+                if sms_from:
+                    data["sms_from_masked"] = DncService.mask_phone(sms_from)
+        return templates.TemplateResponse(request, "settings.html", context(request, user, **data))
+
+    @router.post("/settings")
+    async def settings_submit(
+        request: Request,
+        action: Annotated[str, Form()] = "save",
+        csrf_token: Annotated[str, Form()] = "",
+        church_name: Annotated[str, Form()] = "",
+        max_recipients_per_blast: Annotated[int, Form()] = 500,
+        max_spend_usd_per_blast: Annotated[float, Form()] = 25.0,
+        plivo_auth_id: Annotated[str, Form()] = "",
+        plivo_auth_token: Annotated[str, Form()] = "",
+        default_caller_id: Annotated[str, Form()] = "",
+        sms_from_number: Annotated[str, Form()] = "",
+        verify_number: Annotated[str, Form()] = "",
+        verify_otp: Annotated[str, Form()] = "",
+        verification_id: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        ent = entitlement()
+        if not ent.can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+
+        telephony = telephony_resolver()
+
+        with session_factory() as session:
+            church = get_church(session)
+            if church is None:
+                church = ChurchSettings(church_name=church_name or "My Church")
+                session.add(church)
+                session.flush()
+
+            if action == "initiate_caller_id":
+                number = normalize_phone(verify_number) if verify_number else None
+                if number is None:
+                    return redirect("/settings")
+                try:
+                    result = await telephony.initiate_caller_id_verification(number)
+                except Exception:
+                    return redirect("/settings")
+                resp = redirect("/settings")
+                # Carry the number being verified through the OTP round trip;
+                # it is the admin's own input, scoped to a 15-minute HTTP-only cookie.
+                resp.set_cookie(
+                    "herald_cid_verification",
+                    # Number encrypted at rest even in browser storage; the
+                    # Fernet token is urlsafe base64, safe for cookie values.
+                    f"{result.verification_id}|{box.encrypt(number).decode()}",
+                    httponly=True,
+                    max_age=900,
+                )
+                return resp
+
+            if action == "verify_caller_id":
+                cookie_raw = verification_id or request.cookies.get("herald_cid_verification") or ""
+                vid, _, cookie_number_enc = cookie_raw.partition("|")
+                if vid and verify_otp:
+                    try:
+                        ok = await telephony.verify_caller_id_otp(vid, verify_otp)
+                    except Exception:
+                        ok = False
+                    if ok:
+                        cookie_number: str | None = None
+                        if cookie_number_enc:
+                            try:
+                                cookie_number = box.decrypt(cookie_number_enc.encode())
+                            except Exception:
+                                cookie_number = None
+                        number = (
+                            normalize_phone(verify_number)
+                            if verify_number
+                            else (normalize_phone(cookie_number) if cookie_number else None)
+                        )
+                        if number:
+                            church.default_caller_id = box.encrypt(number)
+                            church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
+                            session.commit()
+                resp = redirect("/settings")
+                resp.delete_cookie("herald_cid_verification")
+                return resp
+
+            if action == "check_10dlc":
+                from_number = decrypt_or_none(church.sms_from_number) or (
+                    normalize_phone(sms_from_number) if sms_from_number else None
+                )
+                if from_number:
+                    try:
+                        readiness = await telephony.check_10dlc_readiness(from_number)
+                        if readiness.ready:
+                            church.sms_10dlc_status = Sms10DlcStatus.VERIFIED
+                        elif readiness.status in ("pending", "partial"):
+                            church.sms_10dlc_status = Sms10DlcStatus.PENDING
+                        else:
+                            church.sms_10dlc_status = Sms10DlcStatus.UNCONFIGURED
+                        session.commit()
+                    except Exception:
+                        pass
+                return redirect("/settings")
+
+            # action == "save"
+            if church_name:
+                church.church_name = church_name
+            church.max_recipients_per_blast = max(1, max_recipients_per_blast)
+            church.max_spend_usd_per_blast = max(0.0, max_spend_usd_per_blast)
+            if plivo_auth_id.strip():
+                church.plivo_auth_id_enc = box.encrypt(plivo_auth_id.strip())
+            if plivo_auth_token.strip():
+                church.plivo_auth_token_enc = box.encrypt(plivo_auth_token.strip())
+            caller = normalize_phone(default_caller_id) if default_caller_id.strip() else None
+            if caller:
+                church.default_caller_id = box.encrypt(caller)
+                if church.caller_id_attestation == CallerIdAttestation.UNKNOWN:
+                    church.caller_id_attestation = CallerIdAttestation.PLIVO_DID
+            sms_from = normalize_phone(sms_from_number) if sms_from_number.strip() else None
+            if sms_from:
+                church.sms_from_number = box.encrypt(sms_from)
+                if church.sms_10dlc_status == Sms10DlcStatus.UNCONFIGURED:
+                    church.sms_10dlc_status = Sms10DlcStatus.PENDING
+            session.commit()
+        return redirect("/settings")
+
+    # -- audio ---------------------------------------------------------------
+
+    @router.get("/audio", response_class=HTMLResponse)
+    def audio_page(request: Request) -> Response:
+        user = current_user(request)
+        if user is None:
+            return redirect("/login")
+        with session_factory() as session:
+            assets = list(
+                session.execute(select(AudioAsset).order_by(AudioAsset.created_at.desc()))
+                .scalars().all()
+            )
+            session.expunge_all()
+        for asset in assets:
+            asset.play_url = build_signed_media_url(asset.id, settings)  # type: ignore[attr-defined]
+        return templates.TemplateResponse(
+            request,
+            "audio.html", context(request, user, assets=assets, error=None, flash=None)
+        )
+
+    async def _save_audio(
+        request: Request,
+        file: UploadFile | None,
+        title: str,
+        source: AudioSource,
+    ) -> Response:
+        user = require_user(request)
+        form = await request.form()
+        try:
+            verify_csrf_or_403(request, str(form.get("csrf_token") or ""))
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if user.role not in (UserRole.SENDER, UserRole.ADMIN):
+            return Response(status_code=403, content="insufficient role")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        if file is None or not file.filename:
+            return redirect("/audio")
+        # Bounded read: never allocate more than the service cap plus one byte,
+        # so oversized uploads are rejected without buffering them in memory.
+        content = await file.read(audio_service.max_bytes + 1)
+        try:
+            with session_factory() as session:
+                audio_service.save(
+                    session,
+                    file.filename,
+                    content,
+                    source,
+                    title=title or None,
+                    created_by_id=user.id,
+                )
+                session.commit()
+        except AudioValidationError:
+            return Response(status_code=422, content="audio validation failed")
+        return redirect("/audio")
+
+    @router.post("/audio/upload")
+    async def audio_upload(
+        request: Request,
+        file: UploadFile | None = None,
+        title: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            return await _save_audio(request, file, title, AudioSource.UPLOAD)
+        except RedirectToLoginError:
+            return redirect("/login")
+
+    @router.post("/audio/record")
+    async def audio_record(
+        request: Request,
+        file: UploadFile | None = None,
+        title: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            return await _save_audio(request, file, title, AudioSource.RECORDING)
+        except RedirectToLoginError:
+            return redirect("/login")
+
+    @router.post("/audio/{asset_id}/test-call")
+    async def audio_test_call(
+        request: Request,
+        asset_id: str,
+        to_number: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            user = require_user(request)
+        except RedirectToLoginError:
+            return redirect("/login")
+        if user.role not in (UserRole.SENDER, UserRole.ADMIN):
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        with session_factory() as session:
+            church = get_church(session)
+            caller = decrypt_or_none(church.default_caller_id) if church else None
+            if caller is None:
+                caller = ""
+            asset = session.get(AudioAsset, asset_id)
+            if asset is None:
+                return Response(status_code=404)
+            try:
+                await orchestrator.send_test_message(
+                    session,
+                    BlastChannel.VOICE,
+                    to_number,
+                    caller,
+                    telephony_resolver(),
+                    audio_asset_id=asset.id,
+                )
+            except ValueError:
+                return Response(status_code=422, content="invalid destination number")
+        return redirect("/audio")
+
+    # -- blasts --------------------------------------------------------------
+
+    def ten_dlc_status() -> str:
+        with session_factory() as session:
+            church = get_church(session)
+            return church.sms_10dlc_status.value if church else "unconfigured"
+
+    @router.get("/blasts/new", response_class=HTMLResponse)
+    def blast_new_page(request: Request) -> Response:
+        try:
+            user = require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        with session_factory() as session:
+            assets = list(
+                session.execute(select(AudioAsset).order_by(AudioAsset.created_at.desc()))
+                .scalars().all()
+            )
+            session.expunge_all()
+        return templates.TemplateResponse(
+            request,
+            "blast_new.html",
+            context(
+                request,
+                user,
+                assets=assets,
+                error=None,
+                flash=None,
+                ten_dlc_status=ten_dlc_status(),
+            ),
+        )
+
+    @router.post("/blasts/draft")
+    async def blast_draft(request: Request) -> Response:
+        try:
+            user = require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        form = await request.form()
+        try:
+            verify_csrf_or_403(request, str(form.get("csrf_token") or ""))
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+
+        title = str(form.get("title") or "").strip()
+        channel_raw = str(form.get("channel") or "voice")
+        channel = BlastChannel.VOICE if channel_raw == "voice" else BlastChannel.SMS
+        recipient_method = str(form.get("recipient_method") or "paste")
+
+        candidates: list[RecipientCandidate] = []
+        parse_notes: list[str] = []
+        if recipient_method == "csv":
+            upload = form.get("csv_file")
+            csv_text = ""
+            if isinstance(upload, StarletteUploadFile) and upload.filename:
+                csv_text = (await upload.read()).decode("utf-8", errors="replace")
+            filter_raw = str(form.get("phone_filter") or "primary_preferred")
+            try:
+                filter_mode = PhoneFilterMode(filter_raw)
+            except ValueError:
+                filter_mode = PhoneFilterMode.PRIMARY_PREFERRED
+            realm = RealmCsvProvider(csv_text, filter_mode=filter_mode)
+            if realm.detect() is not None:
+                try:
+                    candidates, errors = realm.parse_rows()
+                    parse_notes = [f"row {e.row_number}: {e.reason}" for e in errors][:10]
+                except ValueError:
+                    candidates = []
+            else:
+                generic = GenericCsvProvider(csv_text)
+                if generic.is_configured():
+                    candidates = await generic.fetch_recipients()
+        else:
+            pasted = str(form.get("pasted_text") or "")
+            candidates = extract_from_text(pasted)
+
+        sms_body = str(form.get("sms_body") or "")
+        audio_asset_id = str(form.get("audio_asset_id") or "") or None
+        append_footer = str(form.get("append_opt_out_footer") or "") == "yes"
+
+        with session_factory() as session:
+            summary = dnc_service.filter_recipients(session, candidates, channel)
+            stats = {
+                "duplicates": summary.duplicate_count,
+                "invalid": len(summary.invalid_entries) + len(parse_notes),
+                "notes": parse_notes,
+            }
+            church = get_church(session)
+            caller = decrypt_or_none(church.default_caller_id) if church else None
+            if channel == BlastChannel.SMS and church is not None:
+                caller = decrypt_or_none(church.sms_from_number) or caller
+            if not caller:
+                return templates.TemplateResponse(
+                    request,
+                    "blast_new.html",
+                    context(
+                        request, user, assets=[], flash=None,
+                        error="Configure a caller ID / SMS from number in Settings first.",
+                        ten_dlc_status=ten_dlc_status(),
+                    ),
+                    status_code=422,
+                )
+            try:
+                # Church-configured caps tighten (never loosen) the startup caps.
+                church_recipient_cap = (
+                    church.max_recipients_per_blast if church is not None else None
+                )
+                if church_recipient_cap is not None and len(candidates) > church_recipient_cap:
+                    raise BlastCapExceededError(
+                        "candidate count exceeds church recipient cap",
+                        cap=float(church_recipient_cap),
+                        requested=float(len(candidates)),
+                        kind="recipients",
+                    )
+                church_spend_cap = (
+                    church.max_spend_usd_per_blast if church is not None else None
+                )
+                blast = orchestrator.create_draft(
+                    session,
+                    title or "Untitled blast",
+                    channel,
+                    candidates,
+                    caller,
+                    audio_asset_id=audio_asset_id if channel == BlastChannel.VOICE else None,
+                    sms_body=sms_body if channel == BlastChannel.SMS else None,
+                    append_opt_out_footer=append_footer,
+                    max_spend_usd=church_spend_cap,
+                    created_by_id=user.id,
+                )
+                session.commit()
+            except BlastCapExceededError as exc:
+                session.rollback()
+                return Response(status_code=422, content=f"blast cap exceeded: {exc}")
+            except ValueError as exc:
+                session.rollback()
+                return Response(status_code=422, content=str(exc))
+            blast_id = blast.id
+            # Stash parse notes for the confirmation page in a short-lived cookie.
+            response = redirect(f"/blasts/{blast_id}/confirm")
+            response.set_cookie(
+                "herald_parse_notes",
+                json.dumps(stats),
+                max_age=600,
+                httponly=True,
+            )
+            return response
+
+    def _confirmation_context(
+        request: Request, user: User, blast_id: str
+    ) -> tuple[Blast, object, dict[str, object]] | Response:
+        with session_factory() as session:
+            blast = session.get(Blast, blast_id)
+            if blast is None:
+                return Response(status_code=404)
+            try:
+                preview = orchestrator.prepare_confirmation(session, blast_id)
+            except BlastStateError as exc:
+                return Response(status_code=422, content=str(exc))
+            session.expunge_all()
+        notes: list[str] = []
+        duplicates = 0
+        invalid = 0
+        raw_notes = request.cookies.get("herald_parse_notes")
+        if raw_notes:
+            try:
+                data = json.loads(raw_notes)
+                if isinstance(data, dict):
+                    notes = [str(n) for n in data.get("notes", [])]
+                    duplicates = int(data.get("duplicates", 0))
+                    invalid = int(data.get("invalid", 0))
+            except (ValueError, TypeError):
+                notes = []
+        extra: dict[str, object] = {
+            "blast": blast,
+            "preview": preview,
+            "duplicates_removed": duplicates,
+            "invalid_count": invalid,
+            "invalid_entries": notes,
+            "error": None,
+            "flash": None,
+        }
+        return blast, preview, extra
+
+    @router.get("/blasts/{blast_id}/confirm", response_class=HTMLResponse)
+    def blast_confirm_page(request: Request, blast_id: str) -> Response:
+        try:
+            user = require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        result = _confirmation_context(request, user, blast_id)
+        if isinstance(result, Response):
+            return result
+        _blast, _preview, extra = result
+        response = templates.TemplateResponse(
+            request,
+            "blast_confirm.html", context(request, user, **extra)
+        )
+        response.delete_cookie("herald_parse_notes")
+        return response
+
+    @router.post("/blasts/{blast_id}/confirm")
+    async def blast_confirm_submit(
+        request: Request,
+        blast_id: str,
+        confirmation_token: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+        opt_in_attested: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+
+        with session_factory() as session:
+            try:
+                await orchestrator.confirm_and_start(
+                    session,
+                    blast_id,
+                    confirmation_token,
+                    telephony_resolver(),
+                    opt_in_attested=opt_in_attested == "yes",
+                )
+                session.commit()
+            except BlastStateError as exc:
+                session.rollback()
+                return Response(status_code=422, content=str(exc))
+        return redirect(f"/blasts/{blast_id}")
+
+    @router.get("/blasts/{blast_id}", response_class=HTMLResponse)
+    def blast_detail(request: Request, blast_id: str) -> Response:
+        user = current_user(request)
+        if user is None:
+            return redirect("/login")
+        with session_factory() as session:
+            blast = session.get(Blast, blast_id)
+            if blast is None:
+                return Response(status_code=404)
+            rows = session.execute(
+                select(BlastRecipient.status, func.count())
+                .where(BlastRecipient.blast_id == blast_id)
+                .group_by(BlastRecipient.status)
+            ).all()
+            breakdown = sorted(
+                ((status.value, count) for status, count in rows), key=lambda x: x[0]
+            )
+            active_states = {
+                RecipientStatus.DIALING,
+                RecipientStatus.ANSWERED,
+                RecipientStatus.VOICEMAIL_RESTARTED,
+            }
+            has_active_calls = any(status in active_states and count for status, count in rows)
+            session.expunge_all()
+        cancellable = blast.status in (
+            BlastStatus.RUNNING,
+            BlastStatus.CONFIRMED,
+            BlastStatus.DRAFT,
+        ) or has_active_calls
+        return templates.TemplateResponse(
+            request,
+            "blast_detail.html",
+            context(
+                request,
+                user,
+                blast=blast,
+                status_breakdown=breakdown,
+                cancellable=cancellable,
+                flash=None,
+            ),
+        )
+
+    @router.post("/blasts/{blast_id}/cancel")
+    async def blast_cancel(
+        request: Request,
+        blast_id: str,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        with session_factory() as session:
+            try:
+                await orchestrator.cancel_blast(session, blast_id, telephony_resolver())
+                session.commit()
+            except BlastStateError:
+                return Response(status_code=404)
+        return redirect(f"/blasts/{blast_id}")
+
+    # -- DNC -----------------------------------------------------------------
+
+    @router.get("/dnc", response_class=HTMLResponse)
+    def dnc_page(request: Request) -> Response:
+        user = current_user(request)
+        if user is None:
+            return redirect("/login")
+        with session_factory() as session:
+            entries = dnc_service.list_entries(session, active_only=True)
+            for entry in entries:
+                entry.masked_phone = DncService.mask_phone(  # type: ignore[attr-defined]
+                    dnc_service.decrypt_phone(entry)
+                )
+            session.expunge_all()
+        return templates.TemplateResponse(
+            request,
+            "dnc.html",
+            context(
+                request,
+                user,
+                entries=entries,
+                is_admin=user.role == UserRole.ADMIN,
+                error=None,
+                flash=None,
+            ),
+        )
+
+    @router.post("/dnc/add")
+    def dnc_add(
+        request: Request,
+        phone: Annotated[str, Form()] = "",
+        channel: Annotated[str, Form()] = "all",
+        reason: Annotated[str, Form()] = "",
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        try:
+            dnc_channel = DncChannel(channel)
+        except ValueError:
+            dnc_channel = DncChannel.ALL
+        with session_factory() as session:
+            try:
+                dnc_service.add_opt_out(
+                    session, phone, dnc_channel, DncSource.MANUAL, reason=reason or None
+                )
+                session.commit()
+            except ValueError:
+                return Response(status_code=422, content="invalid phone number")
+        return redirect("/dnc")
+
+    @router.post("/dnc/{entry_id}/remove")
+    def dnc_remove(
+        request: Request,
+        entry_id: str,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        with session_factory() as session:
+            from herald.db.models import DncEntry
+
+            entry = session.get(DncEntry, entry_id)
+            if entry is None:
+                return Response(status_code=404)
+            entry.is_active = False
+            session.commit()
+        return redirect("/dnc")
+
+    @router.get("/dnc/export.csv")
+    def dnc_export(request: Request) -> Response:
+        # DNC export stays available even when the entitlement is suspended
+        # (DEC-003 §5: restrictive but non-destructive).
+        user = current_user(request)
+        if user is None:
+            return redirect("/login")
+        with session_factory() as session:
+            csv_text = dnc_service.export_csv(session, masked=True, active_only=False)
+        return Response(
+            content=csv_text,
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=dnc-export.csv"},
+        )
+
+    return router
+
+
+__all__ = [
+    "RedirectToLoginError",
+    "create_ui_router",
+    "csrf_token_for",
+]

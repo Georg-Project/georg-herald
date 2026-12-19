@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Do-Not-Contact — Herald{% endblock %}
+{% block content %}
+<h1>Do-Not-Contact List</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+<div class="card">
+  <div class="row">
+    <div>
+      {% if is_admin and can_write %}
+      <h2>Add entry</h2>
+      <form method="post" action="/dnc/add">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Phone number</label>
+        <input type="tel" name="phone" placeholder="+1XXXXXXXXXX" required>
+        <label>Channel</label>
+        <select name="channel">
+          <option value="all">All</option>
+          <option value="voice">Voice</option>
+          <option value="sms">SMS</option>
+        </select>
+        <label>Reason (optional)</label>
+        <input type="text" name="reason">
+        <div class="actions"><button type="submit">Add</button></div>
+      </form>
+      {% endif %}
+    </div>
+    <div>
+      <h2>Export</h2>
+      <p class="muted">Download the DNC registry as CSV (phone numbers masked).</p>
+      <a class="btn secondary" href="/dnc/export.csv">Export CSV</a>
+    </div>
+  </div>
+</div>
+<div class="card">
+  <h2>Entries</h2>
+  {% if entries %}
+  <table>
+    <thead><tr><th>Phone</th><th>Channel</th><th>Source</th><th>Reason</th><th>Added</th><th></th></tr></thead>
+    <tbody>
+    {% for e in entries %}
+      <tr>
+        <td>{{ e.masked_phone }}</td>
+        <td>{{ e.channel.value }}</td>
+        <td>{{ e.source.value }}</td>
+        <td>{{ e.reason or '—' }}</td>
+        <td class="muted">{{ e.created_at.strftime('%Y-%m-%d') }}</td>
+        <td>
+          {% if is_admin and can_write %}
+          <form method="post" action="/dnc/{{ e.id }}/remove" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="secondary">Remove</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No active DNC entries.</p>{% endif %}
+</div>
+{% endblock %}

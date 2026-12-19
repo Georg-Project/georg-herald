@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import uuid
 
 import httpx
 
@@ -57,8 +58,9 @@ class ByoPlivoProvider:
         answer_url: str,
         stay_alone: bool = True,
     ) -> MpcCallResult:
-        digest = hashlib.sha256(to_e164.encode()).digest()[:9]
-        mpc_name = "herald_" + base64.urlsafe_b64encode(digest).decode()
+        # Unique per-call room name prevents collisions across concurrent blasts
+        # to the same destination number.
+        mpc_name = f"herald-{uuid.uuid4().hex}"
         response = await self._client.post(
             self._url(f"MultiPartyCall/name_{mpc_name}/Participant/"),
             json={

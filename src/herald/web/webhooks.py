@@ -49,6 +49,7 @@ def create_webhooks_router(
     telephony: TelephonyProvider,
     dnc_service: DncService,
     plivo_auth_token: str = "",
+    auth_token_getter: Callable[[], str] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     box = SecretBox(settings.secret_key)
@@ -59,6 +60,7 @@ def create_webhooks_router(
     # In-memory per-call MPC state. Reconstructed state after a restart is
     # conservative: unknown join time means no further voicemail restarts.
     mpc_states: dict[str, MpcCallState] = {}
+    test_states: dict[str, MpcCallState] = {}
 
     def verify(
         request: Request,
@@ -66,7 +68,8 @@ def create_webhooks_router(
         signature: str | None,
         params: dict[str, str] | None = None,
     ) -> bool:
-        if not plivo_auth_token:
+        token = auth_token_getter() if auth_token_getter is not None else plivo_auth_token
+        if not token:
             # No signing key configured: never trust inbound webhooks.
             return False
         nonce = request.headers.get("x-plivo-signature-v3-nonce")
@@ -74,10 +77,10 @@ def create_webhooks_router(
         checker = cast(Callable[..., bool], telephony.verify_webhook_signature)
         try:
             return bool(
-                checker(url, body, signature, plivo_auth_token, nonce=nonce, params=params)
+                checker(url, body, signature, token, nonce=nonce, params=params)
             )
         except TypeError:
-            return bool(checker(url, body, signature, plivo_auth_token))
+            return bool(checker(url, body, signature, token))
 
     @router.get("/media/{asset_id}")
     def get_media(asset_id: str, token: str = "") -> Response:
@@ -91,6 +94,63 @@ def create_webhooks_router(
             if not path.exists():
                 return Response(status_code=404)
             return FileResponse(path, media_type="audio/mpeg")
+
+    @router.post("/webhooks/plivo/mpc/test/{asset_id}")
+    async def mpc_test_event(asset_id: str, request: Request) -> Response:
+        """Voice test-call webhook: plays one audio asset in a 1-participant MPC.
+
+        Stateless apart from in-memory engine state; no Blast row required.
+        """
+        body = await request.body()
+        form = await request.form()
+        params = {str(k): str(v) for k, v in form.items()}
+        signature = request.headers.get("x-plivo-signature-v3")
+        if not verify(request, body, signature, params):
+            return Response(status_code=403)
+
+        event_name = str(form.get("Event") or form.get("event") or "")
+        mpc_name = str(form.get("MPCName") or form.get("mpc_name") or "")
+        call_uuid = str(form.get("CallUUID") or form.get("call_uuid") or "")
+
+        with session_factory() as session:
+            asset = session.get(AudioAsset, asset_id)
+            if asset is None:
+                return Response(status_code=404)
+            audio_url = build_signed_media_url(asset.id, settings)
+
+        state_key = mpc_name or call_uuid or asset_id
+        state = test_states.get(state_key)
+        if state is None:
+            state = MpcCallState(
+                mpc_name=mpc_name,
+                call_uuid=call_uuid,
+                audio_url=audio_url,
+            )
+            test_states[state_key] = state
+
+        try:
+            event_time = float(str(form.get("EventTime") or "")) or None
+        except ValueError:
+            event_time = None
+        digit = form.get("Digits") or form.get("Digit")
+        exit_cause = form.get("ExitCause") or form.get("HangupCause")
+        actions = engine.handle_event(
+            state,
+            event_name,
+            event_time=event_time,
+            digit=str(digit) if digit else None,
+            exit_cause=str(exit_cause) if exit_cause else None,
+        )
+        for action in actions:
+            if action.kind == "PlayAudio" and action.audio_url:
+                await telephony.play_mpc_audio(state.mpc_name, state.call_uuid, action.audio_url)
+            elif action.kind == "RestartAudio" and action.audio_url:
+                await telephony.stop_mpc_audio(state.mpc_name, state.call_uuid)
+                await telephony.play_mpc_audio(state.mpc_name, state.call_uuid, action.audio_url)
+            elif action.kind == "EndMpc":
+                await telephony.end_mpc(state.mpc_name)
+                test_states.pop(state_key, None)
+        return Response(status_code=200)
 
     @router.post("/webhooks/plivo/mpc/{blast_id}/{recipient_id}")
     async def mpc_event(blast_id: str, recipient_id: str, request: Request) -> Response:

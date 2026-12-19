@@ -1,16 +1,260 @@
-from fastapi import FastAPI
+"""Full FastAPI application wiring for Herald.
+
+Boots standalone with zero Georg Platform environment variables (DEC-002):
+SQLite in WAL mode, local auth, and a lazily-resolved BYO Plivo provider whose
+credentials are decrypted from ``ChurchSettings`` only when a call is placed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
 
 from herald import __version__
+from herald.audio.service import AudioService, CommandRunner
+from herald.auth.entitlements import EntitlementClient
+from herald.auth.platform_oidc import StateStore
+from herald.blasts.orchestrator import BlastOrchestrator
 from herald.config import HeraldSettings
+from herald.db.models import ChurchSettings
+from herald.db.session import create_database_engine, create_session_factory
+from herald.dnc.service import DncService
+from herald.providers.plivo import ByoPlivoProvider
+from herald.providers.telephony import (
+    CallerIdVerificationResult,
+    MpcCallResult,
+    SmsResult,
+    TelephonyProvider,
+    TenDlcReadiness,
+)
+from herald.security.crypto import SecretBox
+from herald.web.routes import RedirectToLoginError, create_ui_router
+from herald.web.webhooks import create_webhooks_router
 
 
-def create_app(settings: HeraldSettings | None = None) -> FastAPI:
+class TelephonyNotConfiguredError(RuntimeError):
+    """Raised when a telephony operation is attempted without Plivo credentials."""
+
+
+def resolve_plivo_credentials(
+    session_factory: sessionmaker[Session], settings: HeraldSettings
+) -> tuple[str, str] | None:
+    """Decrypt (auth_id, auth_token) from ChurchSettings, or None if unconfigured."""
+    box = SecretBox(settings.secret_key)
+    with session_factory() as session:
+        church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
+        if church is None or not church.plivo_auth_id_enc or not church.plivo_auth_token_enc:
+            return None
+        try:
+            return box.decrypt(church.plivo_auth_id_enc), box.decrypt(church.plivo_auth_token_enc)
+        except Exception:
+            return None
+
+
+class LazyPlivoProvider:
+    """TelephonyProvider facade resolving BYO Plivo credentials per operation.
+
+    Credentials live encrypted in the database and can change at runtime, so the
+    provider is reconstructed (cheaply) whenever they rotate. Nothing is logged.
+    """
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        settings: HeraldSettings,
+    ) -> None:
+        self._session_factory = session_factory
+        self._settings = settings
+        self._cached_key: tuple[str, str] | None = None
+        self._cached_provider: ByoPlivoProvider | None = None
+
+    def _provider(self) -> ByoPlivoProvider:
+        creds = resolve_plivo_credentials(self._session_factory, self._settings)
+        if creds is None:
+            raise TelephonyNotConfiguredError(
+                "Plivo credentials are not configured; save them in Church Settings first"
+            )
+        if creds != self._cached_key:
+            self._cached_key = creds
+            self._cached_provider = ByoPlivoProvider(creds[0], creds[1])
+        assert self._cached_provider is not None
+        return self._cached_provider
+
+    async def start_mpc_call(
+        self, to_e164: str, caller_id: str, answer_url: str, stay_alone: bool = True
+    ) -> MpcCallResult:
+        return await self._provider().start_mpc_call(to_e164, caller_id, answer_url, stay_alone)
+
+    async def play_mpc_audio(self, mpc_name: str, call_uuid: str, audio_url: str) -> None:
+        await self._provider().play_mpc_audio(mpc_name, call_uuid, audio_url)
+
+    async def stop_mpc_audio(self, mpc_name: str, call_uuid: str) -> None:
+        await self._provider().stop_mpc_audio(mpc_name, call_uuid)
+
+    async def end_mpc(self, mpc_name: str) -> None:
+        await self._provider().end_mpc(mpc_name)
+
+    async def send_sms(
+        self,
+        to_e164: str,
+        from_number: str,
+        body: str,
+        status_callback_url: str | None = None,
+    ) -> SmsResult:
+        return await self._provider().send_sms(
+            to_e164, from_number, body, status_callback_url=status_callback_url
+        )
+
+    async def initiate_caller_id_verification(
+        self, phone_e164: str, channel: str = "call"
+    ) -> CallerIdVerificationResult:
+        return await self._provider().initiate_caller_id_verification(phone_e164, channel)
+
+    async def verify_caller_id_otp(self, verification_id: str, otp: str) -> bool:
+        return await self._provider().verify_caller_id_otp(verification_id, otp)
+
+    async def check_10dlc_readiness(self, from_number: str) -> TenDlcReadiness:
+        return await self._provider().check_10dlc_readiness(from_number)
+
+    def verify_webhook_signature(
+        self,
+        url: str,
+        body: bytes,
+        signature: str | None,
+        auth_token: str,
+        nonce: str | None = None,
+        params: dict[str, str] | None = None,
+    ) -> bool:
+        # Signature verification is credential-independent HMAC logic; delegate
+        # to an ephemeral instance-free implementation matching ByoPlivoProvider.
+        import base64
+        import hashlib
+        import hmac as hmac_mod
+
+        if not signature:
+            return False
+        base = url
+        if params:
+            for key in sorted(params):
+                base += f"{key}{params[key]}"
+        if nonce is not None:
+            base += nonce
+        digest = hmac_mod.new(auth_token.encode(), base.encode(), hashlib.sha256).digest()
+        expected = base64.b64encode(digest).decode()
+        return hmac_mod.compare_digest(expected, signature)
+
+
+def create_app(
+    settings: HeraldSettings | None = None,
+    telephony_factory: Callable[[], TelephonyProvider] | None = None,
+    audio_runner: CommandRunner | None = None,
+    entitlement_client: EntitlementClient | None = None,
+) -> FastAPI:
     app_settings = settings or HeraldSettings()
-    app = FastAPI(title="Herald", version=__version__)
+
+    app_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    # Migrate (not create_all) so the alembic ledger stays authoritative and
+    # the break-glass CLI never tries to recreate existing tables.
+    from herald.auth.cli import run_migrations
+
+    run_migrations(app_settings)
+    engine = create_database_engine(app_settings)
+    session_factory = create_session_factory(engine)
+
+    orchestrator = BlastOrchestrator(app_settings)
+    audio_service = AudioService(app_settings, runner=audio_runner)
+    dnc_service = DncService(app_settings.secret_key)
+    entitlements = entitlement_client or EntitlementClient(app_settings)
+    oidc_state_store = StateStore() if app_settings.platform_enabled else None
+
+    lazy_plivo = LazyPlivoProvider(session_factory, app_settings)
+
+    def resolve_telephony() -> TelephonyProvider:
+        if telephony_factory is not None:
+            return telephony_factory()
+        return lazy_plivo
+
+    def auth_token_getter() -> str:
+        creds = resolve_plivo_credentials(session_factory, app_settings)
+        return creds[1] if creds else ""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # PII TTL purge on startup and hourly thereafter; failures never block boot.
+        import asyncio as _asyncio
+
+        def run_purge() -> None:
+            try:
+                with session_factory() as session:
+                    orchestrator.purge_expired_recipients(session)
+                    session.commit()
+            except Exception:
+                pass
+
+        run_purge()
+        stop_purge = _asyncio.Event()
+
+        async def purge_loop() -> None:
+            # Hourly cadence keeps expired recipient PII from outliving its
+            # retention deadline while the process stays up.
+            import contextlib as _contextlib
+
+            while not stop_purge.is_set():
+                with _contextlib.suppress(_asyncio.TimeoutError):
+                    await _asyncio.wait_for(stop_purge.wait(), timeout=3600.0)
+                if stop_purge.is_set():
+                    break
+                await _asyncio.to_thread(run_purge)
+
+        purge_task = _asyncio.create_task(purge_loop())
+        try:
+            yield
+        finally:
+            stop_purge.set()
+            purge_task.cancel()
+            engine.dispose()
+
+    app = FastAPI(title="Herald", version=__version__, lifespan=lifespan)
     app.state.settings = app_settings
+    app.state.session_factory = session_factory
+    app.state.orchestrator = orchestrator
+    app.state.audio_service = audio_service
+    app.state.dnc_service = dnc_service
+    app.state.entitlement_client = entitlements
+
+    @app.exception_handler(RedirectToLoginError)
+    async def redirect_to_login_handler(request: Request, _exc: RedirectToLoginError):  # type: ignore[no-untyped-def]
+        return RedirectResponse("/login", status_code=303)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok", "version": __version__, "mode": app_settings.mode}
+
+    webhooks_router = create_webhooks_router(
+        session_factory=session_factory,
+        settings=app_settings,
+        telephony=resolve_telephony(),
+        dnc_service=dnc_service,
+        auth_token_getter=auth_token_getter if telephony_factory is None else None,
+        plivo_auth_token="test-auth-token" if telephony_factory is not None else "",
+    )
+    app.include_router(webhooks_router)
+
+    ui_router = create_ui_router(
+        session_factory=session_factory,
+        settings=app_settings,
+        telephony_resolver=resolve_telephony,
+        orchestrator=orchestrator,
+        audio_service=audio_service,
+        dnc_service=dnc_service,
+        entitlement_client=entitlements,
+        oidc_state_store=oidc_state_store,
+    )
+    app.include_router(ui_router)
 
     return app

@@ -157,6 +157,7 @@ class BlastOrchestrator:
             status=BlastStatus.DRAFT,
             audio_asset_id=audio_asset_id if channel == BlastChannel.VOICE else None,
             sms_body=sms_body if channel == BlastChannel.SMS else None,
+            sms_append_footer=append_opt_out_footer,
             caller_id=self._box.encrypt(caller_id),
             recipient_count=recipient_count,
             dnc_excluded_count=summary.dnc_excluded_count,
@@ -225,7 +226,7 @@ class BlastOrchestrator:
         if blast.channel == BlastChannel.VOICE and blast.audio_asset is not None:
             audio_duration = blast.audio_asset.duration_seconds
         elif blast.channel == BlastChannel.SMS and blast.sms_body:
-            final_body = format_sms_body(blast.sms_body)
+            final_body = format_sms_body(blast.sms_body, blast.sms_append_footer)
             sms_segments = count_segments(final_body)
             sms_encoding = detect_encoding(final_body)
 
@@ -311,7 +312,9 @@ class BlastOrchestrator:
                 continue
             if recipient.status != RecipientStatus.QUEUED:
                 continue
-            if capping or (unit_cost > 0 and spent + unit_cost > cap):
+            # Epsilon tolerance: binary floating-point accumulation must not
+            # cancel the final recipient of an exactly-at-cap blast.
+            if capping or (unit_cost > 0 and spent + unit_cost > cap + 1e-9):
                 capping = True
                 recipient.status = RecipientStatus.CANCELLED
                 recipient.error_message = "spend cap reached mid-blast"
@@ -349,7 +352,9 @@ class BlastOrchestrator:
                         with contextlib.suppress(Exception):
                             await telephony.end_mpc(result.mpc_name)
                 else:
-                    body = format_sms_body(blast.sms_body or "")
+                    body = format_sms_body(
+                        blast.sms_body or "", blast.sms_append_footer
+                    )
                     status_url = (
                         f"{self._settings.base_url}/webhooks/plivo/sms/status/"
                         f"{blast.id}/{recipient.id}"
@@ -367,7 +372,7 @@ class BlastOrchestrator:
                     # final outcome; never overwrite it with the interim SENT.
                     if recipient.status == RecipientStatus.QUEUED:
                         recipient.status = RecipientStatus.SENT
-                spent += unit_cost
+                spent = round(spent + unit_cost, 9)
             except Exception as exc:  # provider failure must not halt the blast
                 recipient.status = RecipientStatus.FAILED
                 recipient.error_message = type(exc).__name__
@@ -401,7 +406,10 @@ class BlastOrchestrator:
         if normalized is None:
             raise ValueError("destination is not valid E.164-normalizable input")
         if channel == BlastChannel.VOICE:
-            answer_url = f"{self._settings.base_url}/webhooks/plivo/mpc/test/test"
+            answer_url = (
+                f"{self._settings.base_url}/webhooks/plivo/mpc/test/"
+                f"{audio_asset_id or 'none'}"
+            )
             result = await telephony.start_mpc_call(normalized, caller_id, answer_url)
             return result.call_uuid
         if not sms_body:

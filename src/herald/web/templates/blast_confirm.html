@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Confirm Blast — Herald{% endblock %}
+{% block content %}
+<h1>Confirm &amp; Send</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+<div class="card">
+  <h2>{{ blast.title }}</h2>
+  <table>
+    <tr><th>Channel</th><td>{{ blast.channel.value }}</td></tr>
+    <tr><th>Recipients</th><td>{{ preview.recipient_count }}</td></tr>
+    <tr><th>Duplicates removed</th><td>{{ duplicates_removed }}</td></tr>
+    <tr><th>Invalid entries</th><td>{{ invalid_count }}</td></tr>
+    <tr><th>DNC excluded</th><td>{{ preview.dnc_excluded_count }}</td></tr>
+    <tr><th>Caller ID</th><td>{{ preview.caller_id_masked or '—' }}</td></tr>
+    {% if preview.audio_duration_seconds is not none %}<tr><th>Audio duration</th><td>{{ '%.0f'|format(preview.audio_duration_seconds) }}s</td></tr>{% endif %}
+    {% if preview.sms_segments is not none %}<tr><th>SMS segments</th><td>{{ preview.sms_segments }} ({{ preview.sms_encoding }})</td></tr>{% endif %}
+    <tr><th>Estimated cost</th><td>{{ '$%.4f'|format(preview.estimated_cost_usd or 0) }}</td></tr>
+    <tr><th>Spend cap</th><td>{{ '$%.2f'|format(preview.max_spend_usd or 0) }}</td></tr>
+  </table>
+  {% if preview.ten_dlc_warning and blast.channel.value == 'sms' %}
+  <div class="banner warn" style="margin-top:1rem;">{{ preview.ten_dlc_warning }}</div>
+  {% endif %}
+  {% if invalid_entries %}
+  <p class="muted">Invalid entries skipped:</p>
+  <ul class="muted">{% for e in invalid_entries %}<li>{{ e }}</li>{% endfor %}</ul>
+  {% endif %}
+  <form method="post" action="/blasts/{{ blast.id }}/confirm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="confirmation_token" value="{{ preview.confirmation_token }}">
+    {% if blast.channel.value == 'sms' %}
+    <label style="margin-top:1rem;color:var(--ink);"><input type="checkbox" name="opt_in_attested" value="yes" style="width:auto;" required> I attest every recipient has explicitly opted in to receive SMS messages from this church.</label>
+    {% endif %}
+    <div class="actions">
+      <button type="submit">Confirm &amp; Send</button>
+      <a class="btn secondary" href="/">Back</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

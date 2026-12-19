@@ -171,6 +171,7 @@ class Blast(Base):
     )
     audio_asset_id: Mapped[str | None] = mapped_column(ForeignKey("audio_assets.id"), nullable=True)
     sms_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sms_append_footer: Mapped[bool] = mapped_column(Boolean, default=True)
     caller_id: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     recipient_count: Mapped[int] = mapped_column(Integer, default=0)
     dnc_excluded_count: Mapped[int] = mapped_column(Integer, default=0)
