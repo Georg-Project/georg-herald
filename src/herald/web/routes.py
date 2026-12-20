@@ -25,7 +25,12 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from herald.audio.service import AudioService, AudioValidationError, build_signed_media_url
 from herald.auth.entitlements import Entitlement, EntitlementClient
-from herald.auth.oidc_config import OIDCRuntimeConfig, env_oidc_config, resolve_oidc_config
+from herald.auth.oidc_config import (
+    GEORG_OIDC_ISSUER,
+    OIDCRuntimeConfig,
+    env_oidc_config,
+    resolve_oidc_config,
+)
 from herald.auth.passwords import verify_password
 from herald.auth.platform_oidc import (
     JWKSCache,
@@ -797,8 +802,15 @@ def create_ui_router(
             new_oidc_issuer = oidc_issuer.strip() or None
             new_oidc_client_id = oidc_client_id.strip() or None
             previous_provider = church.oidc_provider or "disabled"
+
+            def _effective_issuer(issuer: str | None, for_provider: str) -> str | None:
+                if for_provider == "georg":
+                    return issuer or GEORG_OIDC_ISSUER
+                return issuer
+
             endpoint_changed = (
-                (church.oidc_issuer or None) != new_oidc_issuer
+                _effective_issuer(church.oidc_issuer or None, previous_provider)
+                != _effective_issuer(new_oidc_issuer, provider)
                 or (church.oidc_client_id or None) != new_oidc_client_id
             )
             active_provider_changed = (

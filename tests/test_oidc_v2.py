@@ -12,7 +12,12 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from herald.auth.oidc_config import OIDCRuntimeConfig, resolve_oidc_config
+from herald.auth.oidc_config import (
+    GEORG_OIDC_ISSUER,
+    GEORG_PLATFORM_API_URL,
+    OIDCRuntimeConfig,
+    resolve_oidc_config,
+)
 from herald.auth.passwords import hash_password
 from herald.auth.platform_oidc import JWKSCache, OIDCError, validate_oidc_id_token
 from herald.auth.sessions import SESSION_COOKIE_NAME, encode_session
@@ -136,6 +141,180 @@ def test_custom_oidc_allowed_domain_enforcement(rsa_keypair) -> None:
         )["sub"]
         == "custom-sub-1"
     )
+
+
+def test_georg_preset_defaults_to_canonical_issuer(tmp_path: Path) -> None:
+    assert GEORG_OIDC_ISSUER == "https://id.georg.church"
+    assert GEORG_PLATFORM_API_URL == "https://api.georg.church"
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/canon.db",
+        oidc_provider="georg",
+        oidc_client_id=CLIENT_ID,
+        platform_org_id="org-1",
+    )
+    config = resolve_oidc_config(settings)
+    assert config.provider == "georg"
+    assert config.issuer == "https://id.georg.church"
+    assert config.platform_api_url == "https://api.georg.church"
+    assert config.enabled
+    assert config.mode == "platform"
+
+
+def test_georg_preset_explicit_issuer_overrides_canonical_default(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/override.db",
+        oidc_provider="georg",
+        oidc_issuer=ISSUER,
+        oidc_client_id=CLIENT_ID,
+        platform_org_id="org-1",
+        platform_api_url="https://api.example.org",
+    )
+    config = resolve_oidc_config(settings)
+    assert config.issuer == ISSUER
+    assert config.platform_api_url == "https://api.example.org"
+
+
+def test_georg_preset_database_config_defaults_to_canonical_issuer(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/dbcanon.db",
+        data_dir=tmp_path / "data",
+    )
+    app = create_app(settings)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            ChurchSettings(
+                church_name="Test",
+                oidc_provider="georg",
+                oidc_client_id=CLIENT_ID,
+                oidc_platform_org_id="org-1",
+            )
+        )
+        session.commit()
+    config = resolve_oidc_config(settings, factory)
+    assert config.provider == "georg"
+    assert config.issuer == "https://id.georg.church"
+    assert config.platform_api_url == "https://api.georg.church"
+
+
+def test_georg_preset_whitespace_new_issuer_falls_back_to_legacy(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/ws.db",
+        oidc_provider="georg",
+        oidc_issuer="   ",
+        platform_oidc_issuer="https://legacy-idp.example.org",
+        oidc_client_id=CLIENT_ID,
+        platform_org_id="org-1",
+    )
+    config = resolve_oidc_config(settings)
+    assert config.issuer == "https://legacy-idp.example.org"
+
+
+def test_legacy_env_without_endpoints_uses_canonical_defaults(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/legacydefaults.db",
+        platform_oidc_client_id="legacy-client",
+        platform_org_id="org-1",
+    )
+    config = resolve_oidc_config(settings)
+    assert config.provider == "georg"
+    assert config.source == "legacy-env"
+    assert config.issuer == "https://id.georg.church"
+    assert config.platform_api_url == "https://api.georg.church"
+    assert settings.platform_enabled
+
+
+def _login_admin(client: TestClient) -> str:
+    page = client.get("/login")
+    token = page.text.split('name="csrf_token" value="')[1].split('"')[0]
+    client.post(
+        "/login",
+        data={
+            "email": "admin@example.org",
+            "password": "break-glass-password",
+            "csrf_token": token,
+        },
+    )
+    session_cookie = client.cookies.get(SESSION_COOKIE_NAME)
+    return csrf_token_for(session_cookie, SECRET)
+
+
+def test_clearing_canonical_georg_issuer_keeps_client_secret(tmp_path: Path) -> None:
+    from herald.auth.entitlements import Entitlement, EntitlementStatus
+
+    class PaidEntitlements:
+        def current(self):
+            return Entitlement.from_status(EntitlementStatus.PAID)
+
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/ui.db",
+        data_dir=tmp_path / "data",
+        base_url="http://herald.test",
+    )
+    app = create_app(settings, entitlement_client=PaidEntitlements())
+    client = TestClient(app, follow_redirects=False)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            User(
+                email="admin@example.org",
+                password_hash=hash_password("break-glass-password"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+        )
+        session.add(
+            ChurchSettings(
+                church_name="Test",
+                oidc_provider="georg",
+                oidc_issuer="https://id.georg.church",
+                oidc_client_id=CLIENT_ID,
+                oidc_client_secret_enc=SecretBox(SECRET).encrypt("georg-secret"),
+                oidc_platform_org_id="org-1",
+            )
+        )
+        session.commit()
+    csrf = _login_admin(client)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf,
+            "action": "save",
+            "church_name": "Test Church",
+            "max_recipients_per_blast": "500",
+            "max_spend_usd_per_blast": "25",
+            "oidc_provider": "georg",
+            "oidc_issuer": "",
+            "oidc_client_id": CLIENT_ID,
+            "oidc_client_secret": "",
+            "oidc_platform_org_id": "org-1",
+        },
+    )
+    assert response.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.oidc_issuer is None
+        assert church.oidc_client_secret_enc is not None
+        assert SecretBox(SECRET).decrypt(church.oidc_client_secret_enc) == "georg-secret"
+    config = resolve_oidc_config(settings, factory)
+    assert config.issuer == "https://id.georg.church"
+
+
+def test_whitespace_legacy_values_do_not_trigger_georg_backcompat(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/wslegacy.db",
+        platform_oidc_client_id="   ",
+        platform_org_id="org-1",
+    )
+    assert not settings.platform_enabled
+    assert resolve_oidc_config(settings).provider == "disabled"
 
 
 def test_custom_oidc_does_not_require_platform_fields() -> None:

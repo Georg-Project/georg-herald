@@ -72,14 +72,17 @@ No OIDC environment variables or Settings UI provider are required. `/healthz` r
 
 ### Georg preset
 
-Use the Georg preset when the church should share the hosted Georg Platform login with Passwords and Media. Configure:
+Use the Georg preset when the church should share the hosted Georg Platform login with Passwords and Media. The canonical locked Georg endpoints are the OIDC issuer `https://id.georg.church` and the Platform API `https://api.georg.church`; both are the preset defaults and only need to be set when overriding them. Configure:
 
 - `HERALD_OIDC_PROVIDER=georg`
-- `HERALD_OIDC_ISSUER` (or legacy `HERALD_PLATFORM_OIDC_ISSUER`)
 - `HERALD_OIDC_CLIENT_ID` (or legacy `HERALD_PLATFORM_OIDC_CLIENT_ID`)
 - `HERALD_OIDC_CLIENT_SECRET` (or legacy `HERALD_PLATFORM_OIDC_CLIENT_SECRET`)
 - `HERALD_PLATFORM_ORG_ID`
-- `HERALD_PLATFORM_API_URL`
+
+Optionally override the canonical endpoints:
+
+- `HERALD_OIDC_ISSUER` (or legacy `HERALD_PLATFORM_OIDC_ISSUER`) — defaults to `https://id.georg.church`
+- `HERALD_PLATFORM_API_URL` — defaults to `https://api.georg.church`
 
 Alternatively, an admin can save the same values in **Settings → Single Sign-On (OIDC)**. Georg mode pins the configured organization, maps only recognized Georg roles fail-closed, enforces Herald entitlements, supports RP-Initiated Logout, and makes `/healthz` report `platform`.
 

@@ -20,6 +20,15 @@ from herald.security.crypto import SecretBox
 
 VALID_PROVIDERS = {"disabled", "georg", "custom"}
 
+# Canonical Georg Platform endpoints locked in georg-architecture DEC-003/DEC-004.
+# The Georg preset uses these when an operator does not override them explicitly.
+GEORG_OIDC_ISSUER = "https://id.georg.church"
+GEORG_PLATFORM_API_URL = "https://api.georg.church"
+
+
+def _georg_default(value: str | None, canonical: str) -> str | None:
+    return _clean(value) or canonical
+
 
 @dataclass(frozen=True)
 class OIDCRuntimeConfig:
@@ -76,7 +85,10 @@ def env_oidc_config(settings: HeraldSettings) -> OIDCRuntimeConfig | None:
         if provider == "georg":
             return OIDCRuntimeConfig(
                 provider="georg",
-                issuer=_clean(settings.oidc_issuer) or _clean(settings.platform_oidc_issuer),
+                issuer=_georg_default(
+                    _clean(settings.oidc_issuer) or settings.platform_oidc_issuer,
+                    GEORG_OIDC_ISSUER,
+                ),
                 client_id=(
                     _clean(settings.oidc_client_id) or _clean(settings.platform_oidc_client_id)
                 ),
@@ -84,7 +96,7 @@ def env_oidc_config(settings: HeraldSettings) -> OIDCRuntimeConfig | None:
                 or _clean(settings.platform_oidc_client_secret),
                 allowed_domain=_clean(settings.oidc_allowed_domain),
                 platform_org_id=_clean(settings.platform_org_id),
-                platform_api_url=_clean(settings.platform_api_url),
+                platform_api_url=_georg_default(settings.platform_api_url, GEORG_PLATFORM_API_URL),
                 source="env",
             )
         if provider == "custom":
@@ -102,11 +114,11 @@ def env_oidc_config(settings: HeraldSettings) -> OIDCRuntimeConfig | None:
     if settings.platform_enabled:
         return OIDCRuntimeConfig(
             provider="georg",
-            issuer=_clean(settings.platform_oidc_issuer),
+            issuer=_georg_default(settings.platform_oidc_issuer, GEORG_OIDC_ISSUER),
             client_id=_clean(settings.platform_oidc_client_id),
             client_secret=_clean(settings.platform_oidc_client_secret),
             platform_org_id=_clean(settings.platform_org_id),
-            platform_api_url=_clean(settings.platform_api_url),
+            platform_api_url=_georg_default(settings.platform_api_url, GEORG_PLATFORM_API_URL),
             source="legacy-env",
         )
     return None
@@ -128,14 +140,23 @@ def database_oidc_config(session: Session, settings: HeraldSettings) -> OIDCRunt
             # Fail closed without downgrading a configured Georg deployment to
             # unrestricted standalone operation.
             configuration_error = True
+    is_georg = provider == "georg"
     return OIDCRuntimeConfig(
         provider=provider,
-        issuer=_clean(church.oidc_issuer),
+        issuer=(
+            _georg_default(church.oidc_issuer, GEORG_OIDC_ISSUER)
+            if is_georg
+            else _clean(church.oidc_issuer)
+        ),
         client_id=_clean(church.oidc_client_id),
         client_secret=secret,
         allowed_domain=_clean(church.oidc_allowed_domain),
         platform_org_id=_clean(church.oidc_platform_org_id),
-        platform_api_url=_clean(church.oidc_platform_api_url),
+        platform_api_url=(
+            _georg_default(church.oidc_platform_api_url, GEORG_PLATFORM_API_URL)
+            if is_georg
+            else _clean(church.oidc_platform_api_url)
+        ),
         source="database",
         configuration_error=configuration_error,
     )
