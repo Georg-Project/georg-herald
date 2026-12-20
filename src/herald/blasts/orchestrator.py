@@ -291,10 +291,9 @@ class BlastOrchestrator:
                 raise BlastStateError(
                     "SMS opt-out reconciliation failed; blast not started"
                 ) from exc
-            refreshed = session.get(Blast, blast_id)
-            if refreshed is None:
-                raise BlastStateError("blast not found")
-            blast = refreshed
+            session.refresh(blast)
+            if blast.status != BlastStatus.DRAFT:
+                raise BlastStateError("blast changed state during SMS reconciliation")
 
         blast.status = BlastStatus.CONFIRMED
         session.flush()

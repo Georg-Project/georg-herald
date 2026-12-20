@@ -263,3 +263,43 @@ def test_idle_readiness_completed_blast_with_live_call_is_busy(tmp_path: Path) -
         assert readiness.active_blasts == 1
         assert readiness.in_flight_recipients == 1
     engine.dispose()
+
+
+async def test_sms_blast_does_not_override_cancel_during_reconciliation(tmp_path: Path) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    add_church(factory, settings.secret_key)
+    orchestrator = BlastOrchestrator(settings)
+
+    class CancellingInboundProvider(MockTelephonyProvider):
+        blast_id = ""
+
+        async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
+            with factory() as other_session:
+                await orchestrator.cancel_blast(other_session, self.blast_id, self)
+                other_session.commit()
+            return []
+
+    telephony = CancellingInboundProvider()
+    with factory() as session:
+        blast = orchestrator.create_draft(
+            session,
+            "sms",
+            BlastChannel.SMS,
+            [
+                RecipientCandidate(
+                    display_name="A", phone_raw=PHONE, phone_type="mobile", source="test"
+                )
+            ],
+            CALLER,
+            sms_body="hello",
+        )
+        session.commit()
+        telephony.blast_id = blast.id
+        preview = orchestrator.prepare_confirmation(session, blast.id)
+        with pytest.raises(BlastStateError, match="changed state"):
+            await orchestrator.confirm_and_start(
+                session, blast.id, preview.confirmation_token, telephony, opt_in_attested=True
+            )
+        session.refresh(blast)
+        assert blast.status == BlastStatus.CANCELLED
+    engine.dispose()
