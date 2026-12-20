@@ -105,7 +105,8 @@ def build_authorization_url(
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
-    return f"{authorization_endpoint}?{urlencode(params)}"
+    separator = "&" if "?" in authorization_endpoint else "?"
+    return f"{authorization_endpoint}{separator}{urlencode(params)}"
 
 
 def _b64url_decode(value: str) -> bytes:

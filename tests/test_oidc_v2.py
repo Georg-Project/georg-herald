@@ -368,6 +368,21 @@ def test_custom_oidc_preserves_existing_local_admin_role(
         assert user.role is UserRole.ADMIN
 
 
+def test_authorization_url_preserves_existing_endpoint_query() -> None:
+    from herald.auth.platform_oidc import StateStore, build_authorization_url
+
+    entry = StateStore().issue()
+    url = build_authorization_url(
+        HeraldSettings(secret_key=SECRET),
+        entry,
+        f"{ISSUER}/authorize?prompt=consent",
+        "http://herald.test/auth/oidc/callback",
+        client_id=CLIENT_ID,
+    )
+    assert "?prompt=consent&response_type=code" in url
+    assert url.count("?") == 1
+
+
 def test_custom_oidc_does_not_match_subject_across_issuers(
     custom_env, monkeypatch, rsa_keypair
 ) -> None:
