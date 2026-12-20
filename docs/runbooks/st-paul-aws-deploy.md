@@ -3,8 +3,9 @@
 Deploy a standalone, BYO-Plivo Herald instance for St. Paul Austin on AWS.
 Georg-hosted Herald is always-on, while this standalone host may remain always-on
 or optionally use self-hosted idle-shutdown. Idle-shutdown is safe for SMS consent
-state because Herald reconciles missed inbound Plivo `STOP`/`UNSTOP` messages at
-startup and again immediately before dispatching an SMS blast.
+state because Plivo enforces `STOP`/`UNSTOP` carrier-side while Herald sleeps;
+Herald mirrors the resulting zero-cost `error_code=200` blocks at startup and
+again immediately before dispatching an SMS blast.
 
 ## 1. Provision the host
 
@@ -99,9 +100,10 @@ In the Plivo console, for the DID/application:
   `https://herald.stpaulaustin.org/webhooks/plivo/voice/...` as shown in the
   Herald admin UI.
 
-Live webhooks remain the lowest-latency path. If the host sleeps, missed inbound
-keyword messages are reconciled from Plivo before further SMS sends; a failed
-pre-blast reconciliation blocks that SMS blast rather than risking a non-compliant send.
+Live webhooks remain the lowest-latency path. If the host sleeps, Plivo still
+blocks stopped recipients carrier-side; Herald reconciles the resulting
+`error_code=200` metadata before further SMS sends. Reconciliation is
+best-effort and does not block dispatch because Plivo remains the enforcement layer.
 
 ## 8. A2P 10DLC readiness checklist
 

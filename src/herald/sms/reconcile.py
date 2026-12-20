@@ -1,4 +1,4 @@
-"""Pull-based reconciliation of inbound Plivo SMS opt-out keywords."""
+"""Pull-based reconciliation of Plivo DND-blocked outbound SMS."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from herald.config import HeraldSettings
 from herald.db.models import ChurchSettings, DncChannel, DncSource
 from herald.dnc.service import DncService
 from herald.providers.telephony import TelephonyProvider
-from herald.sms.inbound import classify_inbound_sms
 
 
 @dataclass(frozen=True)
@@ -36,17 +35,19 @@ def plivo_sms_configured(session: Session) -> bool:
     )
 
 
-async def reconcile_inbound_sms(
+async def reconcile_dnd_blocked_sms(
     session: Session,
     settings: HeraldSettings,
     telephony: TelephonyProvider,
     *,
     now: datetime | None = None,
 ) -> SmsReconciliationResult:
-    """Mirror inbound STOP/UNSTOP messages into DNC and advance the watermark.
+    """Mirror Plivo `error_code=200` DND blocks into DNC and advance the watermark.
 
-    Database changes are flushed but not committed here, so callers can make the
-    DNC updates and watermark advancement part of one atomic transaction.
+    Plivo enforces STOP/UNSTOP carrier-side even when Herald is asleep and rejects
+    blocked outbound SMS at zero cost with error code 200. Database changes are
+    flushed but not committed here, so callers can make DNC updates and watermark
+    advancement part of one atomic transaction.
     """
     current = now or datetime.now(UTC)
     church = get_church_settings(session)
@@ -56,7 +57,7 @@ async def reconcile_inbound_sms(
     if since.tzinfo is None:
         since = since.replace(tzinfo=UTC)
 
-    records = await telephony.list_inbound_messages(since)
+    records = await telephony.list_dnd_blocked_messages(since)
     records = sorted(records, key=lambda record: (record.message_time, record.message_uuid))
     dnc = DncService(settings.secret_key)
     applied = 0
@@ -65,24 +66,19 @@ async def reconcile_inbound_sms(
         message_time = record.message_time
         if message_time.tzinfo is None:
             message_time = message_time.replace(tzinfo=UTC)
-        classification = classify_inbound_sms(record.text)
-        if classification == "opt_out":
-            dnc.add_opt_out(
-                session,
-                record.from_number,
-                DncChannel.SMS,
-                DncSource.SMS_STOP,
-                reason="reconciled inbound STOP keyword",
-            )
-            applied += 1
-        elif classification == "opt_in":
-            applied += dnc.remove_opt_out(session, record.from_number, DncChannel.SMS)
+        dnc.add_opt_out(
+            session,
+            record.to_number,
+            DncChannel.SMS,
+            DncSource.SMS_STOP,
+            reason="Plivo DND block (error_code 200)",
+        )
+        applied += 1
         if message_time > latest:
             latest = message_time
 
     # Advance even when no rows were returned so a quiet installation does not
-    # rescan the full lookback window on every startup. A one-microsecond floor
-    # keeps strict ``message_time__gt`` providers from re-fetching boundary rows.
+    # rescan the full lookback window on every startup.
     watermark = max(current, latest)
     if church is not None:
         church.last_sms_reconciled_at = watermark

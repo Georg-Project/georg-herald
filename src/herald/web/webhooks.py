@@ -246,12 +246,27 @@ def create_webhooks_router(
             return Response(status_code=403)
 
         status_text = str(form.get("Status") or "").lower()
+        error_code = str(form.get("ErrorCode") or form.get("error_code") or "")
         billed = form.get("TotalCost") or form.get("billed_amount")
 
         with session_factory() as session:
             recipient = session.get(BlastRecipient, recipient_id)
             if recipient is None or recipient.blast_id != blast_id:
                 return Response(status_code=404)
+            if error_code == "200":
+                phone = ""
+                if recipient.phone_e164_enc:
+                    phone = box.decrypt(recipient.phone_e164_enc)
+                if not phone:
+                    phone = str(form.get("To") or "")
+                if phone:
+                    dnc_service.add_opt_out(
+                        session,
+                        phone,
+                        DncChannel.SMS,
+                        DncSource.SMS_STOP,
+                        reason="Plivo DND block (error_code 200)",
+                    )
             new_status = _STATUS_MAP.get(status_text)
             if new_status is not None:
                 recipient.status = new_status

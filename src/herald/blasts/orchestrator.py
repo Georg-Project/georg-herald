@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from herald.ingestion.normalize import normalize_phone
 from herald.providers.chms import RecipientCandidate
 from herald.providers.telephony import SmsResult, TelephonyProvider
 from herald.security.crypto import SecretBox
-from herald.sms.reconcile import plivo_sms_configured, reconcile_inbound_sms
+from herald.sms.reconcile import plivo_sms_configured, reconcile_dnd_blocked_sms
 from herald.sms.segments import (
     count_segments,
     detect_encoding,
@@ -281,16 +282,17 @@ class BlastOrchestrator:
             )
 
         if blast.channel == BlastChannel.SMS and plivo_sms_configured(session):
-            # Fail closed: a missed STOP while the self-hosted machine slept must
-            # block dispatch rather than risk a non-compliant send.
+            # Best effort only: Plivo enforces STOP carrier-side at zero cost even
+            # if this local mirror cannot be synchronized. Never expose provider
+            # exception text because HTTP errors can contain credential-bearing URLs.
             try:
-                await reconcile_inbound_sms(session, self._settings, telephony)
+                await reconcile_dnd_blocked_sms(session, self._settings, telephony)
                 session.commit()
             except Exception as exc:
                 session.rollback()
-                raise BlastStateError(
-                    "SMS opt-out reconciliation failed; blast not started"
-                ) from exc
+                logging.getLogger(__name__).warning(
+                    "pre-blast SMS DND reconciliation failed: %s", type(exc).__name__
+                )
             session.refresh(blast)
             if blast.status != BlastStatus.DRAFT:
                 raise BlastStateError("blast changed state during SMS reconciliation")

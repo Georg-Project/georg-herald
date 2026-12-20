@@ -12,7 +12,7 @@ import httpx
 
 from herald.providers.telephony import (
     CallerIdVerificationResult,
-    InboundSmsRecord,
+    DndBlockedSmsRecord,
     MpcCallResult,
     SmsResult,
     TenDlcReadiness,
@@ -130,30 +130,9 @@ class ByoPlivoProvider:
         message_uuid = str(uuids[0]) if isinstance(uuids, list) and uuids else str(uuids)
         return SmsResult(message_uuid=message_uuid)
 
-    @staticmethod
-    def _extract_message_text(item: dict[str, object]) -> str | None:
-        for key in ("text", "message_text", "body", "message"):
-            value = item.get(key)
-            if value is not None:
-                return str(value)
-        return None
-
-    async def _inbound_message_text(self, item: dict[str, object]) -> str:
-        text = self._extract_message_text(item)
-        message_uuid = str(item.get("message_uuid") or "")
-        if text is None and message_uuid:
-            response = await self._client.get(self._url(f"Message/{message_uuid}/"))
-            response.raise_for_status()
-            detail = response.json()
-            if isinstance(detail, dict):
-                text = self._extract_message_text(detail)
-        if text is None:
-            raise ValueError("inbound Plivo message content is unavailable")
-        return text
-
-    async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
-        """List inbound SMS newer than ``since``, following Plivo offset pagination."""
-        records: list[InboundSmsRecord] = []
+    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
+        """List outbound SMS blocked by Plivo DND (`error_code=200`)."""
+        records: list[DndBlockedSmsRecord] = []
         limit = 20  # Plivo List Messages maximum page size
         offset = 0
         since_utc = since.astimezone(UTC) if since.tzinfo else since.replace(tzinfo=UTC)
@@ -161,7 +140,8 @@ class ByoPlivoProvider:
             response = await self._client.get(
                 self._url("Message/"),
                 params={
-                    "message_direction": "inbound",
+                    "message_direction": "outbound",
+                    "error_code": "200",
                     "message_time__gt": since_utc.strftime("%Y-%m-%d %H:%M:%S.%f"),
                     "limit": limit,
                     "offset": offset,
@@ -182,13 +162,14 @@ class ByoPlivoProvider:
                     continue
                 if message_time.tzinfo is None:
                     message_time = message_time.replace(tzinfo=UTC)
-                message_uuid = str(item.get("message_uuid") or "")
+                to_number = str(item.get("to_number") or item.get("to") or "")
+                if not to_number:
+                    raise ValueError("DND-blocked Plivo message is missing its recipient")
                 records.append(
-                    InboundSmsRecord(
-                        from_number=str(item.get("from_number") or item.get("from") or ""),
-                        text=await self._inbound_message_text(item),
+                    DndBlockedSmsRecord(
+                        to_number=to_number,
                         message_time=message_time,
-                        message_uuid=message_uuid,
+                        message_uuid=str(item.get("message_uuid") or ""),
                     )
                 )
             if len(objects) < limit:

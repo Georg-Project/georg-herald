@@ -31,14 +31,14 @@ from herald.idle import evaluate_idle_readiness
 from herald.providers.plivo import ByoPlivoProvider
 from herald.providers.telephony import (
     CallerIdVerificationResult,
-    InboundSmsRecord,
+    DndBlockedSmsRecord,
     MpcCallResult,
     SmsResult,
     TelephonyProvider,
     TenDlcReadiness,
 )
 from herald.security.crypto import SecretBox
-from herald.sms.reconcile import plivo_sms_configured, reconcile_inbound_sms
+from herald.sms.reconcile import plivo_sms_configured, reconcile_dnd_blocked_sms
 from herald.web.routes import RedirectToLoginError, create_ui_router
 from herald.web.webhooks import create_webhooks_router
 
@@ -116,8 +116,8 @@ class LazyPlivoProvider:
             to_e164, from_number, body, status_callback_url=status_callback_url
         )
 
-    async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
-        return await self._provider().list_inbound_messages(since)
+    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
+        return await self._provider().list_dnd_blocked_messages(since)
 
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"
@@ -216,13 +216,13 @@ def create_app(
             try:
                 with session_factory() as session:
                     if plivo_sms_configured(session):
-                        await reconcile_inbound_sms(session, app_settings, resolve_telephony())
+                        await reconcile_dnd_blocked_sms(session, app_settings, resolve_telephony())
                         session.commit()
             except Exception as exc:
                 # HTTP exceptions embed request URLs, and Plivo URLs contain the
                 # account auth ID. Log only the exception type, never its text/URL.
                 logging.getLogger(__name__).warning(
-                    "startup inbound SMS reconciliation failed: %s", type(exc).__name__
+                    "startup SMS DND reconciliation failed: %s", type(exc).__name__
                 )
 
         await run_startup_reconcile()

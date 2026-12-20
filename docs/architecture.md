@@ -22,7 +22,7 @@ Voice delivery uses Plivo Multiparty Call (MPC) as the primary mechanism. Calls 
 
 ### Plivo SMS engine
 
-SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list. For self-hosted deployments that may sleep, Herald also paginates Plivo inbound message history at startup and immediately before confirming an SMS blast, applying keyword outcomes in chronological order and advancing `last_sms_reconciled_at` atomically with those DNC changes. SMS blast dispatch fails closed if reconciliation fails while Plivo SMS is configured.
+SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list when Herald is awake. Plivo also enforces those keywords carrier-side while Herald sleeps: blocked outbound SMS is rejected at zero cost with `error_code=200`. Herald paginates outbound `error_code=200` message metadata at startup and before SMS blasts, mirrors each `to_number` into SMS DNC, and advances `last_sms_reconciled_at` atomically. Live SMS status callbacks with `ErrorCode=200` are mirrored immediately. Reconciliation is best-effort because Plivo remains the enforcement layer; a missed `UNSTOP` while asleep can leave a conservative local opt-out until a later live webhook or admin action.
 
 ### ChMS ingestion
 
@@ -50,7 +50,7 @@ Paid hosting orchestration, billing, metered spend caps, and Georg-managed Plivo
 
 Georg-hosted Herald is operated **always-on** for instant responsiveness and uninterrupted provider webhooks. The optional idle-shutdown mechanism is for self-hosted installations only.
 
-A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale blast has recipients in `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not miss SMS consent state permanently because startup and pre-blast Plivo reconciliation pull inbound `STOP`/`UNSTOP` history before further SMS sends.
+A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale blast has recipients in `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not bypass SMS consent enforcement because Plivo blocks stopped recipients carrier-side; startup and pre-blast reconciliation mirror the resulting zero-cost `error_code=200` blocks into local DNC before further SMS sends.
 
 ## PII minimization and data protection
 

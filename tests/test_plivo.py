@@ -224,14 +224,14 @@ async def test_http_error_raises() -> None:
         await provider.send_sms(SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "hi")
 
 
-async def test_list_inbound_messages_paginates_and_sorts() -> None:
+async def test_list_dnd_blocked_messages_paginates_and_sorts() -> None:
     requests: list[str] = []
 
     def message(idx: int, minutes: int) -> dict[str, str]:
         return {
             "message_uuid": f"m-{idx}",
-            "from_number": SYNTHETIC_PHONE,
-            "text": "STOP" if idx % 2 else "UNSTOP",
+            "to_number": SYNTHETIC_PHONE,
+            "error_code": "200",
             "message_time": (
                 datetime(2026, 12, 1, 12, tzinfo=UTC) + timedelta(minutes=minutes)
             ).isoformat(),
@@ -247,10 +247,11 @@ async def test_list_inbound_messages_paginates_and_sorts() -> None:
         return httpx.Response(200, json={"objects": objects})
 
     provider = make_provider(handler)
-    records = await provider.list_inbound_messages(datetime(2026, 12, 1, tzinfo=UTC))
+    records = await provider.list_dnd_blocked_messages(datetime(2026, 12, 1, tzinfo=UTC))
     assert len(records) == 21
     assert len(requests) == 2
-    assert "message_direction=inbound" in requests[0]
+    assert "message_direction=outbound" in requests[0]
+    assert "error_code=200" in requests[0]
     assert "offset=20" in requests[1]
     assert "limit=20" in requests[0]
     assert (
@@ -259,46 +260,17 @@ async def test_list_inbound_messages_paginates_and_sorts() -> None:
     )
     assert records[0].message_uuid == "m-20"
     assert records[-1].message_uuid == "m-0"
+    assert records[0].to_number == SYNTHETIC_PHONE
 
 
-async def test_list_inbound_messages_fetches_detail_when_list_omits_text() -> None:
-    detail_requests: list[str] = []
-
+async def test_list_dnd_blocked_messages_requires_recipient() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/Message/m-detail/"):
-            detail_requests.append(str(request.url))
-            return httpx.Response(200, json={"text": "STOP"})
-        return httpx.Response(
-            200,
-            json={
-                "objects": [
-                    {
-                        "message_uuid": "m-detail",
-                        "from_number": SYNTHETIC_PHONE,
-                        "message_time": "2026-12-01 12:00:00",
-                    }
-                ]
-            },
-        )
-
-    provider = make_provider(handler)
-    records = await provider.list_inbound_messages(datetime(2026, 11, 30, tzinfo=UTC))
-    assert len(records) == 1
-    assert records[0].text == "STOP"
-    assert detail_requests
-
-
-async def test_list_inbound_messages_fails_closed_when_content_unavailable() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "/Message/m-missing/" in request.url.path:
-            return httpx.Response(200, json={"message_uuid": "m-missing"})
         return httpx.Response(
             200,
             json={
                 "objects": [
                     {
                         "message_uuid": "m-missing",
-                        "from_number": SYNTHETIC_PHONE,
                         "message_time": "2026-12-01 12:00:00",
                     }
                 ]
@@ -306,5 +278,5 @@ async def test_list_inbound_messages_fails_closed_when_content_unavailable() -> 
         )
 
     provider = make_provider(handler)
-    with pytest.raises(ValueError, match="content is unavailable"):
-        await provider.list_inbound_messages(datetime(2026, 11, 30, tzinfo=UTC))
+    with pytest.raises(ValueError, match="missing its recipient"):
+        await provider.list_dnd_blocked_messages(datetime(2026, 11, 30, tzinfo=UTC))

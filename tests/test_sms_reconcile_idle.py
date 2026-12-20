@@ -19,9 +19,9 @@ from herald.db.session import create_database_engine, create_session_factory
 from herald.dnc.service import DncService
 from herald.idle import evaluate_idle_readiness
 from herald.providers.chms import RecipientCandidate
-from herald.providers.telephony import InboundSmsRecord, MockTelephonyProvider
+from herald.providers.telephony import DndBlockedSmsRecord, MockTelephonyProvider
 from herald.security.crypto import SecretBox
-from herald.sms.reconcile import reconcile_inbound_sms
+from herald.sms.reconcile import reconcile_dnd_blocked_sms
 
 PHONE = "+12025550141"
 CALLER = "+12025550142"
@@ -57,64 +57,48 @@ def add_church(factory, secret_key: str) -> None:
         session.commit()
 
 
-def record(text: str, when: datetime, uuid: str = "") -> InboundSmsRecord:
-    return InboundSmsRecord(
-        from_number=PHONE,
-        text=text,
+def record(when: datetime, uuid: str, phone: str = PHONE) -> DndBlockedSmsRecord:
+    return DndBlockedSmsRecord(
+        to_number=phone,
         message_time=when,
-        message_uuid=uuid or f"uuid-{text.lower()}",
+        message_uuid=uuid,
     )
 
 
-async def test_reconcile_stop_then_unstop_and_watermark(tmp_path: Path) -> None:
+async def test_reconcile_dnd_blocks_and_watermark(tmp_path: Path) -> None:
     settings, engine, factory = make_env(tmp_path)
     add_church(factory, settings.secret_key)
     telephony = MockTelephonyProvider()
     base = datetime.now(UTC) - timedelta(days=2)
-    telephony.inbound_messages = [
-        record("UNSTOP", base + timedelta(minutes=2), "u"),
-        record("STOP", base + timedelta(minutes=1), "s"),
+    telephony.dnd_blocked_messages = [
+        record(base + timedelta(minutes=2), "second"),
+        record(base + timedelta(minutes=1), "first", "+12025550143"),
     ]
     with factory() as session:
-        result = await reconcile_inbound_sms(session, settings, telephony)
+        result = await reconcile_dnd_blocked_sms(session, settings, telephony)
         session.commit()
         assert result.fetched_count == 2
         assert result.applied_count == 2
         dnc = DncService(settings.secret_key)
-        assert not dnc.is_opted_out(session, PHONE, BlastChannel.SMS)
+        assert dnc.is_opted_out(session, PHONE, BlastChannel.SMS)
+        assert dnc.is_opted_out(session, "+12025550143", BlastChannel.SMS)
+        entries = dnc.list_entries(session)
+        assert all(entry.channel == DncChannel.SMS for entry in entries)
         church = session.execute(select(ChurchSettings)).scalar_one()
         assert church.last_sms_reconciled_at is not None
     engine.dispose()
 
 
-async def test_reconcile_unstop_then_stop_leaves_opt_out(tmp_path: Path) -> None:
-    settings, engine, factory = make_env(tmp_path)
-    add_church(factory, settings.secret_key)
-    telephony = MockTelephonyProvider()
-    base = datetime.now(UTC) - timedelta(days=2)
-    telephony.inbound_messages = [
-        record("STOP", base + timedelta(minutes=2), "s"),
-        record("UNSTOP", base + timedelta(minutes=1), "u"),
-    ]
-    with factory() as session:
-        await reconcile_inbound_sms(session, settings, telephony)
-        session.commit()
-        assert DncService(settings.secret_key).is_opted_out(session, PHONE, BlastChannel.SMS)
-        entries = DncService(settings.secret_key).list_entries(session, active_only=False)
-        assert entries[0].channel == DncChannel.SMS
-    engine.dispose()
-
-
-class FailingInboundProvider(MockTelephonyProvider):
-    async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
+class FailingReconcileProvider(MockTelephonyProvider):
+    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
         raise RuntimeError("plivo unavailable")
 
 
-async def test_sms_blast_fails_closed_when_reconciliation_errors(tmp_path: Path) -> None:
+async def test_sms_blast_continues_when_reconciliation_errors(tmp_path: Path) -> None:
     settings, engine, factory = make_env(tmp_path)
     add_church(factory, settings.secret_key)
     orchestrator = BlastOrchestrator(settings)
-    telephony = FailingInboundProvider()
+    telephony = FailingReconcileProvider()
     with factory() as session:
         blast = orchestrator.create_draft(
             session,
@@ -130,12 +114,11 @@ async def test_sms_blast_fails_closed_when_reconciliation_errors(tmp_path: Path)
         )
         session.commit()
         preview = orchestrator.prepare_confirmation(session, blast.id)
-        with pytest.raises(BlastStateError, match="reconciliation failed"):
-            await orchestrator.confirm_and_start(
-                session, blast.id, preview.confirmation_token, telephony, opt_in_attested=True
-            )
+        await orchestrator.confirm_and_start(
+            session, blast.id, preview.confirmation_token, telephony, opt_in_attested=True
+        )
         session.refresh(blast)
-        assert blast.status == BlastStatus.DRAFT
+        assert blast.status == BlastStatus.COMPLETED
     engine.dispose()
 
 
@@ -143,7 +126,7 @@ async def test_voice_blast_unaffected_when_reconciliation_would_error(tmp_path: 
     settings, engine, factory = make_env(tmp_path)
     add_church(factory, settings.secret_key)
     orchestrator = BlastOrchestrator(settings)
-    telephony = FailingInboundProvider()
+    telephony = FailingReconcileProvider()
     with factory() as session:
         from herald.db.models import AudioAsset, AudioSource
 
@@ -270,16 +253,16 @@ async def test_sms_blast_does_not_override_cancel_during_reconciliation(tmp_path
     add_church(factory, settings.secret_key)
     orchestrator = BlastOrchestrator(settings)
 
-    class CancellingInboundProvider(MockTelephonyProvider):
+    class CancellingReconcileProvider(MockTelephonyProvider):
         blast_id = ""
 
-        async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
+        async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
             with factory() as other_session:
                 await orchestrator.cancel_blast(other_session, self.blast_id, self)
                 other_session.commit()
             return []
 
-    telephony = CancellingInboundProvider()
+    telephony = CancellingReconcileProvider()
     with factory() as session:
         blast = orchestrator.create_draft(
             session,
