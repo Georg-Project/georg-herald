@@ -112,7 +112,7 @@ python -m herald.idle_check   # exit 0 = safe to sleep, 1 = busy
 curl -fsS http://localhost:8000/healthz
 ```
 
-A host is safe only when no non-stale `RUNNING` blast has `QUEUED` or `DIALING` recipients. Work older than `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` is reported as wedged but does not hold the host awake forever. `deploy/idle-watchdog.sh`, `deploy/herald-idle-watchdog.service`, and `deploy/herald-idle-watchdog.timer` are reference implementations only: they are off unless the operator deliberately installs them and sets `HERALD_IDLE_SHUTDOWN_COMMAND`.
+A host is safe only when no non-stale blast has `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED` recipients. Work older than `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` is reported as wedged but does not hold the host awake forever. `deploy/idle-watchdog.sh`, `deploy/herald-idle-watchdog.service`, and `deploy/herald-idle-watchdog.timer` are reference implementations only: they are off unless the operator deliberately installs them and sets `HERALD_IDLE_SHUTDOWN_COMMAND`.
 
 When SMS is enabled, sleeping does not require an additional webhook queue. On startup Herald pulls Plivo inbound messages since `last_sms_reconciled_at` (or the configured first-run lookback), mirrors `STOP`/`UNSTOP` into DNC in chronological order, and atomically advances the watermark. It repeats reconciliation immediately before dispatching an SMS blast; if Plivo SMS is configured and reconciliation fails, the blast does not start. Voice-only blasts are unaffected.
 

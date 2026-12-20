@@ -50,7 +50,7 @@ Paid hosting orchestration, billing, metered spend caps, and Georg-managed Plivo
 
 Georg-hosted Herald is operated **always-on** for instant responsiveness and uninterrupted provider webhooks. The optional idle-shutdown mechanism is for self-hosted installations only.
 
-A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale `RUNNING` blast has recipients in `QUEUED` or `DIALING`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not miss SMS consent state permanently because startup and pre-blast Plivo reconciliation pull inbound `STOP`/`UNSTOP` history before further SMS sends.
+A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale blast has recipients in `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not miss SMS consent state permanently because startup and pre-blast Plivo reconciliation pull inbound `STOP`/`UNSTOP` history before further SMS sends.
 
 ## PII minimization and data protection
 
