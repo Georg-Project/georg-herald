@@ -666,3 +666,47 @@ def test_custom_oidc_validates_es256_jwks() -> None:
         expected_nonce="nonce-1",
     )
     assert validated["sub"] == "custom-sub-1"
+
+
+def test_entitlement_cache_does_not_cross_georg_organizations(monkeypatch) -> None:
+    from herald.auth.entitlements import EntitlementClient, EntitlementStatus
+
+    current_org = {"value": "org-a"}
+    statuses = {"org-a": "paid", "org-b": "suspended"}
+    calls: list[str] = []
+
+    class Response:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, status: str):
+            self.status = status
+
+        def json(self):
+            return {"status": self.status}
+
+        def raise_for_status(self):
+            return None
+
+    def fake_get(url, headers=None, timeout=None):
+        calls.append(url)
+        org = "org-a" if "/orgs/org-a/" in url else "org-b"
+        return Response(statuses[org])
+
+    def runtime_config() -> OIDCRuntimeConfig:
+        return OIDCRuntimeConfig(
+            provider="georg",
+            issuer=ISSUER,
+            client_id=CLIENT_ID,
+            platform_org_id=current_org["value"],
+            platform_api_url="https://api.example.org",
+        )
+
+    monkeypatch.setattr("httpx.get", fake_get)
+    client = EntitlementClient(
+        HeraldSettings(secret_key=SECRET), runtime_config_resolver=runtime_config
+    )
+    assert client.current().status is EntitlementStatus.PAID
+    current_org["value"] = "org-b"
+    assert client.current().status is EntitlementStatus.SUSPENDED
+    assert len(calls) == 2

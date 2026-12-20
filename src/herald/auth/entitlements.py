@@ -79,6 +79,7 @@ class _CacheEntry:
     etag: str | None
     fetched_at: float
     last_success_at: float
+    cache_key: tuple[str | None, str | None]
 
 
 class EntitlementClient:
@@ -108,7 +109,12 @@ class EntitlementClient:
         if not config.platform_enabled:
             return Entitlement.from_status(EntitlementStatus.STANDALONE)
         current = time.time() if now is None else now
-        if self._cache is not None and current - self._cache.fetched_at < self._cache_ttl:
+        cache_key = (config.platform_api_url, config.platform_org_id)
+        if (
+            self._cache is not None
+            and self._cache.cache_key == cache_key
+            and current - self._cache.fetched_at < self._cache_ttl
+        ):
             return self._cache.entitlement
         try:
             return self._fetch(current)
@@ -131,15 +137,21 @@ class EntitlementClient:
         config = self._config()
         url = f"{config.platform_api_url}/v1/orgs/{config.platform_org_id}/entitlements/herald"
         headers: dict[str, str] = {}
-        if self._cache is not None and self._cache.etag:
+        cache_key = (config.platform_api_url, config.platform_org_id)
+        if self._cache is not None and self._cache.cache_key == cache_key and self._cache.etag:
             headers["If-None-Match"] = self._cache.etag
         response = httpx.get(url, headers=headers, timeout=10.0)
-        if response.status_code == 304 and self._cache is not None:
+        if (
+            response.status_code == 304
+            and self._cache is not None
+            and self._cache.cache_key == cache_key
+        ):
             self._cache = _CacheEntry(
                 entitlement=self._cache.entitlement,
                 etag=self._cache.etag,
                 fetched_at=now,
                 last_success_at=now,
+                cache_key=cache_key,
             )
             return self._cache.entitlement
         response.raise_for_status()
@@ -154,11 +166,18 @@ class EntitlementClient:
             etag=response.headers.get("etag"),
             fetched_at=now,
             last_success_at=now,
+            cache_key=cache_key,
         )
         return entitlement
 
     def _fallback(self, now: float) -> Entitlement:
-        if self._cache is not None and now - self._cache.last_success_at < self._grace:
+        config = self._config()
+        cache_key = (config.platform_api_url, config.platform_org_id)
+        if (
+            self._cache is not None
+            and self._cache.cache_key == cache_key
+            and now - self._cache.last_success_at < self._grace
+        ):
             return self._cache.entitlement
         # Outage beyond grace or never fetched: fail closed read-only.
         return Entitlement.from_status(EntitlementStatus.UNKNOWN)
