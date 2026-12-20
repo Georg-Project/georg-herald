@@ -32,6 +32,8 @@ class HeraldSettings(BaseSettings):
     max_spend_usd_per_blast: float = Field(default=25.0, ge=0)
     default_cps: float = Field(default=2.0, gt=0)
     recipient_retention_days: int = Field(default=14, ge=1)
+    idle_sanity_timeout_minutes: int = Field(default=120, ge=1)
+    sms_reconcile_lookback_days: int = Field(default=30, ge=1)
 
     mpc_restart_window_seconds: int = Field(default=20, ge=1)
     mpc_max_restarts: int = Field(default=3, ge=0)

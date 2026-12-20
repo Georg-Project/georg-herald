@@ -1,9 +1,11 @@
-# Runbook: St. Paul standalone Herald on always-on AWS
+# Runbook: St. Paul standalone Herald on AWS
 
-Deploy a standalone, BYO-Plivo Herald instance for St. Paul Austin on an
-**always-on** AWS host. This host is intentionally separate from Georg Media's
-idle-watchdog host: inbound Plivo `STOP`/`UNSTOP` SMS and voice webhooks must
-stay reachable 24/7, so Herald must never be idled or hibernated.
+Deploy a standalone, BYO-Plivo Herald instance for St. Paul Austin on AWS.
+Georg-hosted Herald is always-on, while this standalone host may remain always-on
+or optionally use self-hosted idle-shutdown. Idle-shutdown is safe for SMS consent
+state because Plivo enforces `STOP`/`UNSTOP` carrier-side while Herald sleeps;
+Herald mirrors the resulting zero-cost `error_code=200` blocks at startup and
+again immediately before dispatching an SMS blast.
 
 ## 1. Provision the host
 
@@ -92,14 +94,16 @@ In the Herald admin UI:
 
 In the Plivo console, for the DID/application:
 
-- Inbound SMS webhook: `https://herald.stpaulaustin.org/webhooks/plivo/sms`
+- Inbound SMS webhook: `https://herald.stpaulaustin.org/webhooks/plivo/sms/inbound`
   — required so `STOP`/`UNSTOP` replies reach the DNC service at any hour.
 - Voice answer/hangup webhooks:
   `https://herald.stpaulaustin.org/webhooks/plivo/voice/...` as shown in the
   Herald admin UI.
 
-This is the reason the host must be always-on: a missed inbound `STOP` is a
-compliance failure.
+Live webhooks remain the lowest-latency path. If the host sleeps, Plivo still
+blocks stopped recipients carrier-side; Herald reconciles the resulting
+`error_code=200` metadata before further SMS sends. Reconciliation is
+best-effort and does not block dispatch because Plivo remains the enforcement layer.
 
 ## 8. A2P 10DLC readiness checklist
 
@@ -138,3 +142,17 @@ stale `herald.db-wal`/`herald.db-shm`, and `docker compose --env-file .env.prod 
   logs raw phone numbers, credentials, or webhook secrets.
 - Platform outage: nothing changes — this deployment is standalone; local
   admin sign-in is unaffected.
+
+## 11. Optional idle-shutdown
+
+Always-on operation remains the simplest production choice. If power cost or host policy makes sleep desirable, install the reference watchdog only after choosing the host shutdown mechanism:
+
+```bash
+sudo install -m 0755 deploy/idle-watchdog.sh /usr/local/sbin/herald-idle-watchdog
+sudo cp deploy/herald-idle-watchdog.service deploy/herald-idle-watchdog.timer /etc/systemd/system/
+# edit the service to set HERALD_COMPOSE_DIR and HERALD_IDLE_SHUTDOWN_COMMAND
+sudo systemctl daemon-reload
+sudo systemctl enable --now herald-idle-watchdog.timer
+```
+
+Do not enable this on Georg-hosted Herald. The default sanity timeout is 120 minutes and can be changed with `HERALD_IDLE_SANITY_TIMEOUT_MINUTES`.

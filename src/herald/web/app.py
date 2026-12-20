@@ -7,8 +7,10 @@ credentials are decrypted from ``ChurchSettings`` only when a call is placed.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 from fastapi import FastAPI, Request
 from fastapi.responses import RedirectResponse
@@ -25,15 +27,18 @@ from herald.config import HeraldSettings
 from herald.db.models import ChurchSettings
 from herald.db.session import create_database_engine, create_session_factory
 from herald.dnc.service import DncService
+from herald.idle import evaluate_idle_readiness
 from herald.providers.plivo import ByoPlivoProvider
 from herald.providers.telephony import (
     CallerIdVerificationResult,
+    DndBlockedSmsRecord,
     MpcCallResult,
     SmsResult,
     TelephonyProvider,
     TenDlcReadiness,
 )
 from herald.security.crypto import SecretBox
+from herald.sms.reconcile import plivo_sms_configured, reconcile_dnd_blocked_sms
 from herald.web.routes import RedirectToLoginError, create_ui_router
 from herald.web.webhooks import create_webhooks_router
 
@@ -110,6 +115,11 @@ class LazyPlivoProvider:
         return await self._provider().send_sms(
             to_e164, from_number, body, status_callback_url=status_callback_url
         )
+
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
+        return await self._provider().list_dnd_blocked_messages(since, from_number)
 
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"
@@ -203,6 +213,21 @@ def create_app(
                 pass
 
         run_purge()
+
+        async def run_startup_reconcile() -> None:
+            try:
+                with session_factory() as session:
+                    if plivo_sms_configured(session):
+                        await reconcile_dnd_blocked_sms(session, app_settings, resolve_telephony())
+                        session.commit()
+            except Exception as exc:
+                # HTTP exceptions embed request URLs, and Plivo URLs contain the
+                # account auth ID. Log only the exception type, never its text/URL.
+                logging.getLogger(__name__).warning(
+                    "startup SMS DND reconciliation failed: %s", type(exc).__name__
+                )
+
+        await run_startup_reconcile()
         stop_purge = _asyncio.Event()
 
         async def purge_loop() -> None:
@@ -238,8 +263,21 @@ def create_app(
         return RedirectResponse("/login", status_code=303)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
-        return {"status": "ok", "version": __version__, "mode": runtime_oidc_config().mode}
+    def healthz() -> dict[str, object]:
+        with session_factory() as session:
+            readiness = evaluate_idle_readiness(
+                session,
+                sanity_timeout_minutes=app_settings.idle_sanity_timeout_minutes,
+            )
+        return {
+            "status": "ok",
+            "version": __version__,
+            "mode": runtime_oidc_config().mode,
+            "idle_safe": readiness.idle_safe,
+            "active_blasts": readiness.active_blasts,
+            "in_flight_recipients": readiness.in_flight_recipients,
+            "wedged_blasts": readiness.wedged_blasts,
+        }
 
     webhooks_router = create_webhooks_router(
         session_factory=session_factory,

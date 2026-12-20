@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -221,3 +222,76 @@ async def test_http_error_raises() -> None:
     provider = make_provider(handler)
     with pytest.raises(httpx.HTTPStatusError):
         await provider.send_sms(SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "hi")
+
+
+async def test_list_dnd_blocked_messages_paginates_and_sorts() -> None:
+    requests: list[str] = []
+
+    def message(idx: int, minutes: int) -> dict[str, str]:
+        return {
+            "message_uuid": f"m-{idx}",
+            "to_number": SYNTHETIC_PHONE,
+            "error_code": "200",
+            "message_time": (
+                datetime(2026, 12, 1, 12, tzinfo=UTC) + timedelta(minutes=minutes)
+            ).isoformat(),
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        offset = int(request.url.params.get("offset", "0"))
+        if offset == 0:
+            objects = [message(index, 20 - index) for index in range(20)]
+        else:
+            objects = [message(20, 0)]
+        return httpx.Response(200, json={"objects": objects})
+
+    provider = make_provider(handler)
+    records = await provider.list_dnd_blocked_messages(datetime(2026, 12, 1, tzinfo=UTC))
+    assert len(records) == 21
+    assert len(requests) == 2
+    assert "message_direction=outbound" in requests[0]
+    assert "error_code=200" in requests[0]
+    assert "offset=20" in requests[1]
+    assert "limit=20" in requests[0]
+    assert (
+        "message_time__gt=2026-12-01+" in requests[0]
+        or "message_time__gt=2026-12-01%20" in requests[0]
+    )
+    assert records[0].message_uuid == "m-20"
+    assert records[-1].message_uuid == "m-0"
+    assert records[0].to_number == SYNTHETIC_PHONE
+
+
+async def test_list_dnd_blocked_messages_requires_recipient() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "objects": [
+                    {
+                        "message_uuid": "m-missing",
+                        "message_time": "2026-12-01 12:00:00",
+                    }
+                ]
+            },
+        )
+
+    provider = make_provider(handler)
+    with pytest.raises(ValueError, match="missing its recipient"):
+        await provider.list_dnd_blocked_messages(datetime(2026, 11, 30, tzinfo=UTC))
+
+
+async def test_list_dnd_blocked_messages_filters_sender() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"objects": []})
+
+    provider = make_provider(handler)
+    await provider.list_dnd_blocked_messages(
+        datetime(2026, 12, 1, tzinfo=UTC),
+        from_number=SYNTHETIC_CALLER_ID.lstrip("+"),
+    )
+    assert f"from_number={SYNTHETIC_CALLER_ID.lstrip(chr(43))}" in requests[0]

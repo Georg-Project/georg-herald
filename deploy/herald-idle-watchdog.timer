@@ -1,0 +1,12 @@
+# Optional reference systemd timer. Install only on self-hosted hosts that
+# intentionally use idle-shutdown; do not install for Georg-hosted always-on Herald.
+[Unit]
+Description=Run Herald idle shutdown watchdog periodically
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

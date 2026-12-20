@@ -316,6 +316,24 @@ def test_sms_status_callback(env) -> None:
     assert response.status_code == 403
 
 
+def test_sms_status_error_200_mirrors_dnc(env) -> None:
+    settings, factory, _telephony, dnc, client = env
+    blast_id, recipient_id = make_sms_blast(settings, factory)
+
+    response = post_signed(
+        client,
+        f"/webhooks/plivo/sms/status/{blast_id}/{recipient_id}",
+        {"Status": "failed", "ErrorCode": "200", "MessageUUID": "msg-dnd"},
+    )
+    assert response.status_code == 200
+    with factory() as session:
+        entries = dnc.list_entries(session)
+        assert len(entries) == 1
+        assert entries[0].channel == DncChannel.SMS
+        assert entries[0].source.value == "sms_stop"
+        assert entries[0].reason == "Plivo DND block (error_code 200)"
+
+
 def test_inbound_stop_mirrors_dnc(env) -> None:
     settings, factory, _telephony, dnc, client = env
     response = post_signed(

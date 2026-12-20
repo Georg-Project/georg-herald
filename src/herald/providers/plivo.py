@@ -6,11 +6,13 @@ import base64
 import hashlib
 import hmac
 import uuid
+from datetime import UTC, datetime
 
 import httpx
 
 from herald.providers.telephony import (
     CallerIdVerificationResult,
+    DndBlockedSmsRecord,
     MpcCallResult,
     SmsResult,
     TenDlcReadiness,
@@ -127,6 +129,61 @@ class ByoPlivoProvider:
         uuids = data.get("message_uuid") or []
         message_uuid = str(uuids[0]) if isinstance(uuids, list) and uuids else str(uuids)
         return SmsResult(message_uuid=message_uuid)
+
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
+        """List outbound SMS blocked by Plivo DND (`error_code=200`)."""
+        records: list[DndBlockedSmsRecord] = []
+        limit = 20  # Plivo List Messages maximum page size
+        offset = 0
+        since_utc = since.astimezone(UTC) if since.tzinfo else since.replace(tzinfo=UTC)
+        while True:
+            response = await self._client.get(
+                self._url("Message/"),
+                params={
+                    key: value
+                    for key, value in {
+                        "message_direction": "outbound",
+                        "error_code": "200",
+                        "message_time__gt": since_utc.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                        "from_number": from_number,
+                        "limit": limit,
+                        "offset": offset,
+                    }.items()
+                    if value is not None
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
+            objects = data.get("objects") or []
+            if not isinstance(objects, list):
+                break
+            for item in objects:
+                if not isinstance(item, dict):
+                    continue
+                raw_time = str(item.get("message_time") or "")
+                try:
+                    message_time = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if message_time.tzinfo is None:
+                    message_time = message_time.replace(tzinfo=UTC)
+                to_number = str(item.get("to_number") or item.get("to") or "")
+                if not to_number:
+                    raise ValueError("DND-blocked Plivo message is missing its recipient")
+                records.append(
+                    DndBlockedSmsRecord(
+                        to_number=to_number,
+                        message_time=message_time,
+                        message_uuid=str(item.get("message_uuid") or ""),
+                        from_number=str(item.get("from_number") or item.get("from") or ""),
+                    )
+                )
+            if len(objects) < limit:
+                break
+            offset += limit
+        return sorted(records, key=lambda record: (record.message_time, record.message_uuid))
 
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"

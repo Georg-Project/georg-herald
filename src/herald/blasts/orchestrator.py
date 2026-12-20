@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from herald.ingestion.normalize import normalize_phone
 from herald.providers.chms import RecipientCandidate
 from herald.providers.telephony import SmsResult, TelephonyProvider
 from herald.security.crypto import SecretBox
+from herald.sms.reconcile import plivo_sms_configured, reconcile_dnd_blocked_sms
 from herald.sms.segments import (
     count_segments,
     detect_encoding,
@@ -279,11 +281,33 @@ class BlastOrchestrator:
                 "SMS blasts require explicit opt-in attestation before sending"
             )
 
+        if blast.channel == BlastChannel.SMS and plivo_sms_configured(session):
+            # Best effort only: Plivo enforces STOP carrier-side at zero cost even
+            # if this local mirror cannot be synchronized. Never expose provider
+            # exception text because HTTP errors can contain credential-bearing URLs.
+            try:
+                blast_sender = self._box.decrypt(blast.caller_id) if blast.caller_id else None
+                await reconcile_dnd_blocked_sms(
+                    session, self._settings, telephony, sender_override=blast_sender
+                )
+                session.commit()
+            except Exception as exc:
+                session.rollback()
+                logging.getLogger(__name__).warning(
+                    "pre-blast SMS DND reconciliation failed: %s", type(exc).__name__
+                )
+            session.refresh(blast)
+            if blast.status != BlastStatus.DRAFT:
+                raise BlastStateError("blast changed state during SMS reconciliation")
+
         blast.status = BlastStatus.CONFIRMED
         session.flush()
         blast.status = BlastStatus.RUNNING
         blast.started_at = datetime.now(UTC)
-        session.flush()
+        # Commit before the first provider call so concurrent watchdogs and
+        # webhook workers can see non-draft in-flight work. A crash after this
+        # point leaves a RUNNING blast for the sanity-timeout path to surface.
+        session.commit()
 
         caller_id = self._box.decrypt(blast.caller_id) if blast.caller_id else ""
         cap = (

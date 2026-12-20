@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -92,6 +93,33 @@ class DncService:
             entry.is_active = False
         session.flush()
         return len(entries)
+
+    def removal_recorded_after(
+        self,
+        session: Session,
+        phone_e164: str,
+        channel: DncChannel,
+        when: datetime,
+    ) -> bool:
+        """Whether this channel has an inactive opt-out removed at/after ``when``."""
+        normalized = normalize_phone(phone_e164)
+        if normalized is None:
+            return False
+        phone_hash = hash_phone(normalized, self._secret_key)
+        stmt = select(DncEntry).where(
+            DncEntry.phone_hash == phone_hash,
+            DncEntry.channel == channel,
+            DncEntry.is_active.is_(False),
+        )
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        for entry in session.execute(stmt).scalars().all():
+            updated = entry.updated_at
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=UTC)
+            if updated >= when:
+                return True
+        return False
 
     def is_opted_out(
         self, session: Session, phone_e164: str, channel: BlastChannel

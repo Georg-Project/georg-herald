@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 
@@ -11,6 +12,14 @@ class MpcCallResult:
 @dataclass(frozen=True)
 class SmsResult:
     message_uuid: str
+
+
+@dataclass(frozen=True)
+class DndBlockedSmsRecord:
+    to_number: str
+    message_time: datetime
+    message_uuid: str = ""
+    from_number: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,6 +58,10 @@ class TelephonyProvider(Protocol):
 
     async def send_sms(self, to_e164: str, from_number: str, body: str) -> SmsResult: ...
 
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]: ...
+
     async def initiate_caller_id_verification(
         self, phone_e164: str
     ) -> CallerIdVerificationResult: ...
@@ -68,6 +81,7 @@ class MockTelephonyProvider:
     def __init__(self) -> None:
         self.calls: list[dict[str, str | bool]] = []
         self.messages: list[dict[str, str]] = []
+        self.dnd_blocked_messages: list[DndBlockedSmsRecord] = []
         self._counter = 0
 
     def _next(self, prefix: str) -> str:
@@ -104,6 +118,23 @@ class MockTelephonyProvider:
         message_uuid = self._next("message")
         self.messages.append({"to": to_e164, "from": from_number, "body": body})
         return SmsResult(message_uuid=message_uuid)
+
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
+        return sorted(
+            (
+                record
+                for record in self.dnd_blocked_messages
+                if record.message_time > since
+                and (
+                    from_number is None
+                    or not record.from_number
+                    or record.from_number.lstrip("+") == from_number.lstrip("+")
+                )
+            ),
+            key=lambda record: (record.message_time, record.message_uuid),
+        )
 
     async def initiate_caller_id_verification(self, phone_e164: str) -> CallerIdVerificationResult:
         return CallerIdVerificationResult(verification_id=self._next("verification"))

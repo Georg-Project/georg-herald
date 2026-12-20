@@ -6,7 +6,7 @@ Herald is a self-contained church phone and SMS broadcast application. A church 
 
 ### FastAPI application
 
-The application is a Python 3.12 FastAPI service with server-rendered Jinja2 administrative UI. It owns authentication, settings, recipient imports, audio management, blast composition/confirmation, webhook ingestion, status views, and DNC management. `/healthz` exposes boot status and whether the instance is operating in `standalone` or `platform` mode.
+The application is a Python 3.12 FastAPI service with server-rendered Jinja2 administrative UI. It owns authentication, settings, recipient imports, audio management, blast composition/confirmation, webhook ingestion, status views, and DNC management. `/healthz` exposes boot status, whether the instance is operating in `standalone` or `platform` mode, and idle-shutdown readiness fields (`idle_safe`, `active_blasts`, `in_flight_recipients`, and `wedged_blasts`).
 
 ### SQLite WAL database
 
@@ -22,7 +22,7 @@ Voice delivery uses Plivo Multiparty Call (MPC) as the primary mechanism. Calls 
 
 ### Plivo SMS engine
 
-SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list.
+SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list when Herald is awake. Plivo also enforces those keywords carrier-side while Herald sleeps: blocked outbound SMS is rejected at zero cost with `error_code=200`. Herald paginates outbound `error_code=200` message metadata at startup and before SMS blasts, mirrors each matching sender's `to_number` into SMS DNC, and advances a sender-scoped `last_sms_reconciled_at` watermark atomically. Pre-blast reconciliation uses the draft's saved sender rather than the currently configured sender. Live SMS status callbacks with `ErrorCode=200` are mirrored immediately. Reconciliation is best-effort because Plivo remains the enforcement layer; a missed `UNSTOP` while asleep can leave a conservative local opt-out until a later live webhook or admin action.
 
 ### ChMS ingestion
 
@@ -45,6 +45,12 @@ OIDC integration is opt-in under `DEC-003` v2 and is disabled by default. Admini
 The Georg preset pins the configured `org_id`; tokens for another organization are rejected. Herald queries `GET /v1/orgs/{org_id}/entitlements/herald` fail-closed, maps only recognized Platform roles, and uses RP-Initiated Logout where supported. A `suspended` entitlement means read-only access plus DNC export; it must not permit sending or destructive changes. Custom OIDC requires `email_verified=true`, optionally enforces one email domain, preserves existing local roles, and provisions new users only as viewers. Custom mode remains `standalone` and performs no Platform entitlement dependency.
 
 Paid hosting orchestration, billing, metered spend caps, and Georg-managed Plivo sub-accounts remain external to this public AGPL repository. The telephony protocol is the seam that can later admit an externally managed provider implementation without coupling core blast logic to Platform.
+
+## Georg-hosted versus self-hosted availability
+
+Georg-hosted Herald is operated **always-on** for instant responsiveness and uninterrupted provider webhooks. The optional idle-shutdown mechanism is for self-hosted installations only.
+
+A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale blast has recipients in `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not bypass SMS consent enforcement because Plivo blocks stopped recipients carrier-side; startup and pre-blast reconciliation mirror the resulting zero-cost `error_code=200` blocks into local DNC before further SMS sends.
 
 ## PII minimization and data protection
 

@@ -24,4 +24,10 @@ def test_healthz_boots_standalone_without_platform_env(monkeypatch, tmp_path) ->
     )
     response = client.get("/healthz")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "version": "0.1.0", "mode": "standalone"}
+    data = response.json()
+    assert data["status"] == "ok"
+    assert data["version"] == "0.1.0"
+    assert data["mode"] == "standalone"
+    assert data["idle_safe"] is True
+    assert data["active_blasts"] == 0
+    assert data["in_flight_recipients"] == 0
