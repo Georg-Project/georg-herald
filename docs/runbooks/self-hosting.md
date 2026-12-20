@@ -61,7 +61,7 @@ Before production US SMS sending:
 
 ## Single Sign-On (OIDC)
 
-Herald supports three identity-provider modes under DEC-003 v2. Local email/password sign-in always remains enabled as the break-glass path.
+Herald supports three identity-provider modes under DEC-003 v2. Local email/password sign-in always remains enabled as the break-glass path. If a bad Georg organization or Platform outage makes entitlements read-only, a local admin with a password can still correct OIDC settings, but cannot use that recovery path to mutate unrelated church, Plivo, caller-ID, or SMS settings.
 
 ### Disabled (default)
 
