@@ -128,7 +128,7 @@ async def test_reconcile_ignores_blocks_from_other_senders(tmp_path: Path) -> No
     telephony = UnfilteredProvider()
     blocked_at = datetime.now(UTC) - timedelta(days=1)
     telephony.dnd_blocked_messages = [
-        record(blocked_at, "other-sender", sender="+12025550199")
+        record(blocked_at, "other-sender", sender=CALLER[:-4] + "0199")
     ]
     with factory() as session:
         result = await reconcile_dnd_blocked_sms(session, settings, telephony)

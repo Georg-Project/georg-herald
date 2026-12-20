@@ -291,6 +291,7 @@ async def test_list_dnd_blocked_messages_filters_sender() -> None:
 
     provider = make_provider(handler)
     await provider.list_dnd_blocked_messages(
-        datetime(2026, 12, 1, tzinfo=UTC), from_number="12025550142"
+        datetime(2026, 12, 1, tzinfo=UTC),
+        from_number=SYNTHETIC_CALLER_ID.lstrip("+"),
     )
-    assert "from_number=12025550142" in requests[0]
+    assert f"from_number={SYNTHETIC_CALLER_ID.lstrip(chr(43))}" in requests[0]
