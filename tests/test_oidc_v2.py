@@ -809,3 +809,76 @@ def test_undecryptable_georg_secret_fails_closed_instead_of_standalone(tmp_path:
     entitlement = EntitlementClient(settings, runtime_config_resolver=lambda: config).current()
     assert entitlement.status is EntitlementStatus.UNKNOWN
     assert not entitlement.can_send_blasts
+
+
+def test_break_glass_admin_can_repair_georg_oidc_when_read_only(tmp_path: Path) -> None:
+    from herald.auth.entitlements import Entitlement, EntitlementStatus
+
+    class SuspendedEntitlements:
+        def current(self):
+            return Entitlement.from_status(EntitlementStatus.SUSPENDED)
+
+    settings = HeraldSettings(
+        database_url=f"sqlite:///{tmp_path}/recovery.db",
+        data_dir=tmp_path / "data",
+        secret_key=SECRET,
+        base_url="http://herald.test",
+    )
+    app = create_app(settings, entitlement_client=SuspendedEntitlements())
+    client = TestClient(app, follow_redirects=False)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            User(
+                email="admin@example.org",
+                password_hash=hash_password("break-glass-password"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+        )
+        session.add(
+            ChurchSettings(
+                church_name="Test Church",
+                oidc_provider="georg",
+                oidc_issuer=ISSUER,
+                oidc_client_id=CLIENT_ID,
+                oidc_platform_org_id="wrong-org",
+                oidc_platform_api_url="https://api.example.org",
+            )
+        )
+        session.commit()
+
+    page = client.get("/login")
+    token = page.text.split('name="csrf_token" value="')[1].split('"')[0]
+    assert (
+        client.post(
+            "/login",
+            data={
+                "email": "admin@example.org",
+                "password": "break-glass-password",
+                "csrf_token": token,
+            },
+        ).status_code
+        == 303
+    )
+    session_cookie = client.cookies.get(SESSION_COOKIE_NAME)
+    assert session_cookie
+    csrf = csrf_token_for(session_cookie, SECRET)
+    form = {
+        "csrf_token": csrf,
+        "action": "save",
+        "church_name": "Test Church",
+        "max_recipients_per_blast": "500",
+        "max_spend_usd_per_blast": "25",
+        "oidc_provider": "georg",
+        "oidc_issuer": ISSUER,
+        "oidc_client_id": CLIENT_ID,
+        "oidc_platform_org_id": "org-stpaul",
+        "oidc_platform_api_url": "https://api.example.org",
+    }
+    assert client.post("/settings", data={**form, "plivo_auth_token": "mutate"}).status_code == 403
+    response = client.post("/settings", data=form)
+    assert response.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.oidc_platform_org_id == "org-stpaul"

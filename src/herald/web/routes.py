@@ -544,7 +544,7 @@ def create_ui_router(
         oidc_platform_api_url: Annotated[str, Form()] = "",
     ) -> Response:
         try:
-            require_role(request, UserRole.ADMIN)
+            user = require_role(request, UserRole.ADMIN)
         except RedirectToLoginError:
             return redirect("/login")
         except PermissionError:
@@ -554,13 +554,26 @@ def create_ui_router(
         except PermissionError:
             return Response(status_code=403, content="invalid CSRF token")
         ent = entitlement()
+        oidc_recovery_mode = False
         if not ent.can_mutate_settings:
-            return Response(status_code=403, content="entitlement suspended: read-only mode")
+            # A local break-glass admin may repair OIDC configuration even when
+            # a bad Georg org or Platform outage makes entitlements read-only.
+            # The inputs are validated below so this exception cannot mutate
+            # non-OIDC church, Plivo, caller-ID, or SMS settings.
+            if (
+                action == "save"
+                and user.password_hash is not None
+                and oidc_runtime().provider == "georg"
+            ):
+                oidc_recovery_mode = True
+            else:
+                return Response(status_code=403, content="entitlement suspended: read-only mode")
 
         telephony = telephony_resolver()
 
         with session_factory() as session:
             church = get_church(session)
+            church_preexists = church is not None
             if church is None:
                 church = ChurchSettings(church_name=church_name or "My Church")
                 session.add(church)
@@ -634,6 +647,22 @@ def create_ui_router(
                 return redirect("/settings")
 
             # action == "save"
+            if oidc_recovery_mode and (
+                not church_preexists
+                or church_name != church.church_name
+                or max_recipients_per_blast != church.max_recipients_per_blast
+                or max_spend_usd_per_blast != church.max_spend_usd_per_blast
+                or plivo_auth_id.strip()
+                or plivo_auth_token.strip()
+                or default_caller_id.strip()
+                or sms_from_number.strip()
+                or verify_number.strip()
+                or verify_otp.strip()
+            ):
+                return Response(
+                    status_code=403,
+                    content="entitlement recovery permits OIDC settings only",
+                )
             if church_name:
                 church.church_name = church_name
             church.max_recipients_per_blast = max(1, max_recipients_per_blast)
