@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -479,6 +480,34 @@ def create_ui_router(
 
     # -- dashboard -----------------------------------------------------------
 
+    def onboarding_state() -> dict[str, object] | None:
+        with session_factory() as session:
+            church = get_church(session)
+            blast_count = session.execute(
+                select(func.count()).select_from(Blast)
+            ).scalar_one()
+            if church is None:
+                return {
+                    "dismissed": False,
+                    "plivo_configured": False,
+                    "caller_id_configured": False,
+                    "contacts_imported": blast_count > 0,
+                    "test_call_sent": False,
+                    "voice_ready": False,
+                    "sms_10dlc_status": "unconfigured",
+                }
+            plivo_configured = bool(church.plivo_auth_id_enc and church.plivo_auth_token_enc)
+            caller_id_configured = church.default_caller_id is not None
+            return {
+                "dismissed": bool(church.onboarding_dismissed),
+                "plivo_configured": plivo_configured,
+                "caller_id_configured": caller_id_configured,
+                "contacts_imported": blast_count > 0,
+                "test_call_sent": church.first_test_call_sent_at is not None,
+                "voice_ready": plivo_configured and caller_id_configured,
+                "sms_10dlc_status": church.sms_10dlc_status.value,
+            }
+
     @router.get("/", response_class=HTMLResponse)
     def dashboard(request: Request) -> Response:
         user = current_user(request)
@@ -491,10 +520,75 @@ def create_ui_router(
                 ).scalars().all()
             )
             session.expunge_all()
+        onboarding = None
+        if user.role in (UserRole.ADMIN, UserRole.SENDER):
+            onboarding = onboarding_state()
         return templates.TemplateResponse(
             request,
-            "dashboard.html", context(request, user, blasts=blasts, flash=None)
+            "dashboard.html",
+            context(
+                request,
+                user,
+                blasts=blasts,
+                flash=None,
+                onboarding=onboarding,
+                sms_webhook_url=f"{settings.base_url.rstrip('/')}/webhooks/plivo/sms/inbound",
+            ),
         )
+
+    # -- onboarding checklist --------------------------------------------------
+
+    @router.post("/onboarding/dismiss")
+    async def onboarding_dismiss(
+        request: Request,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        with session_factory() as session:
+            church = get_church(session)
+            if church is None:
+                church = ChurchSettings(church_name="My Church")
+                session.add(church)
+            church.onboarding_dismissed = True
+            session.commit()
+        return redirect("/")
+
+    @router.post("/onboarding/reopen")
+    async def onboarding_reopen(
+        request: Request,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.SENDER)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        with session_factory() as session:
+            church = get_church(session)
+            if church is None:
+                church = ChurchSettings(church_name="My Church")
+                session.add(church)
+            church.onboarding_dismissed = False
+            session.commit()
+        return redirect("/")
 
     # -- settings ------------------------------------------------------------
 
@@ -519,6 +613,7 @@ def create_ui_router(
                 "oidc_config": oidc_runtime(),
                 "oidc_env_managed": env_oidc_config(settings) is not None,
                 "oidc_callback_url": f"{settings.base_url}/auth/oidc/callback",
+                "sms_webhook_url": f"{settings.base_url}/webhooks/plivo/sms/inbound",
                 "verification_id": request.cookies.get("herald_cid_verification"),  # vid|number
                 "error": None,
                 "flash": flash,
@@ -842,6 +937,9 @@ def create_ui_router(
                 )
             except ValueError:
                 return Response(status_code=422, content="invalid destination number")
+            if church is not None and church.first_test_call_sent_at is None:
+                church.first_test_call_sent_at = datetime.now(UTC)
+                session.commit()
         return redirect("/audio")
 
     # -- blasts --------------------------------------------------------------

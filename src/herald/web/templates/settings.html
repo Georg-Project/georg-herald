@@ -50,7 +50,7 @@
   <label>Callback URL (read-only)</label>
   <input type="text" value="{{ oidc_callback_url }}" readonly onclick="this.select()">
 </div>
-<div class="card">
+<div class="card" id="plivo">
   <h2>BYO Plivo credentials</h2>
   <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
   <label>Auth ID {% if plivo_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
@@ -91,6 +91,11 @@
     {% else %}<span class="badge neutral">Unconfigured</span>{% endif %}
   </p>
   {% if ten_dlc_detail %}<p class="muted">{{ ten_dlc_detail }}</p>{% endif %}
+  <label>Inbound SMS webhook URL — paste this into your Plivo console</label>
+  <div class="webhook-copy">
+    <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Plivo inbound SMS webhook URL" class="webhook-url">
+    <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="if(navigator.clipboard){navigator.clipboard.writeText(this.dataset.copy).then(()=>{this.textContent='Copied';}).catch(()=>{this.textContent='Copy failed — use the text field';});}else{this.textContent='Use the text field to copy';}">Copy webhook URL</button>
+  </div>
   <div class="actions">
     <button type="submit" name="action" value="check_10dlc" class="secondary">Check 10DLC Readiness</button>
   </div>
