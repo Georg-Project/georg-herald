@@ -14,6 +14,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote_plus
 
 import httpx
 from cryptography.hazmat.primitives import hashes
@@ -305,6 +306,12 @@ def map_platform_role(platform_role: str | None) -> UserRole:
     if role is None:
         raise OIDCError("unknown platform role")
     return role
+
+
+def oauth_basic_authorization_header(client_id: str, client_secret: str) -> str:
+    """Build an RFC 6749 Basic authorization header with form-encoded parts."""
+    userpass = f"{quote_plus(client_id, safe='')}:{quote_plus(client_secret, safe='')}"
+    return "Basic " + base64.b64encode(userpass.encode("utf-8")).decode("ascii")
 
 
 def build_logout_url(

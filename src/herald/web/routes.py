@@ -33,6 +33,7 @@ from herald.auth.platform_oidc import (
     build_authorization_url,
     build_logout_url,
     map_platform_role,
+    oauth_basic_authorization_header,
     platform_role_from_claims,
     validate_oidc_id_token,
 )
@@ -380,24 +381,22 @@ def create_ui_router(
             else:
                 # RFC 8414 default when the metadata member is omitted.
                 methods = {"client_secret_basic"}
-            auth = None
+            token_headers = None
             if config.client_secret:
                 if "client_secret_basic" in methods:
-                    auth = (config.client_id or "", config.client_secret)
+                    token_headers = {
+                        "Authorization": oauth_basic_authorization_header(
+                            config.client_id or "", config.client_secret
+                        )
+                    }
                 else:
                     token_data_form["client_secret"] = config.client_secret
             async with httpx.AsyncClient(timeout=10.0) as client:
-                if auth is None:
-                    token_response = await client.post(
-                        discovery["token_endpoint"],
-                        data=token_data_form,
-                    )
-                else:
-                    token_response = await client.post(
-                        discovery["token_endpoint"],
-                        data=token_data_form,
-                        auth=auth,
-                    )
+                token_response = await client.post(
+                    discovery["token_endpoint"],
+                    data=token_data_form,
+                    headers=token_headers,
+                )
                 token_response.raise_for_status()
                 token_data = token_response.json()
             jwks_uri = discovery["jwks_uri"]
