@@ -86,7 +86,8 @@ def env_oidc_config(settings: HeraldSettings) -> OIDCRuntimeConfig | None:
             return OIDCRuntimeConfig(
                 provider="georg",
                 issuer=_georg_default(
-                    settings.oidc_issuer or settings.platform_oidc_issuer, GEORG_OIDC_ISSUER
+                    _clean(settings.oidc_issuer) or settings.platform_oidc_issuer,
+                    GEORG_OIDC_ISSUER,
                 ),
                 client_id=(
                     _clean(settings.oidc_client_id) or _clean(settings.platform_oidc_client_id)

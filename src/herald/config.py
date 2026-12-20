@@ -55,12 +55,13 @@ class HeraldSettings(BaseSettings):
         explicit_provider = (self.oidc_provider or "").strip().lower()
         if explicit_provider in ("disabled", "custom"):
             return False
-        issuer = self.platform_oidc_issuer
         client_id = self.platform_oidc_client_id
         if explicit_provider == "georg":
-            issuer = self.oidc_issuer or self.platform_oidc_issuer
             client_id = self.oidc_client_id or self.platform_oidc_client_id
-        return bool(issuer and client_id and self.platform_org_id and self.platform_api_url)
+        # Issuer and Platform API URL are not required here: the Georg preset
+        # defaults them to the canonical locked endpoints (id.georg.church,
+        # api.georg.church) in herald.auth.oidc_config.
+        return bool(client_id and self.platform_org_id)
 
     @property
     def mode(self) -> str:
