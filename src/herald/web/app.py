@@ -218,9 +218,11 @@ def create_app(
                     if plivo_sms_configured(session):
                         await reconcile_inbound_sms(session, app_settings, resolve_telephony())
                         session.commit()
-            except Exception:
+            except Exception as exc:
+                # HTTP exceptions embed request URLs, and Plivo URLs contain the
+                # account auth ID. Log only the exception type, never its text/URL.
                 logging.getLogger(__name__).warning(
-                    "startup inbound SMS reconciliation failed", exc_info=True
+                    "startup inbound SMS reconciliation failed: %s", type(exc).__name__
                 )
 
         await run_startup_reconcile()
