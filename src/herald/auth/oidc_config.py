@@ -31,9 +31,12 @@ class OIDCRuntimeConfig:
     platform_org_id: str | None = None
     platform_api_url: str | None = None
     source: str = "default"
+    configuration_error: bool = False
 
     @property
     def enabled(self) -> bool:
+        if self.configuration_error:
+            return False
         if self.provider == "custom":
             return bool(self.issuer and self.client_id)
         if self.provider == "georg":
@@ -117,12 +120,14 @@ def database_oidc_config(session: Session, settings: HeraldSettings) -> OIDCRunt
     if provider not in VALID_PROVIDERS:
         provider = "disabled"
     secret: str | None = None
+    configuration_error = False
     if church.oidc_client_secret_enc:
         try:
             secret = SecretBox(settings.secret_key).decrypt(church.oidc_client_secret_enc)
         except Exception:
-            # Fail closed rather than authenticating against partially corrupt config.
-            return OIDCRuntimeConfig(provider="disabled", source="database")
+            # Fail closed without downgrading a configured Georg deployment to
+            # unrestricted standalone operation.
+            configuration_error = True
     return OIDCRuntimeConfig(
         provider=provider,
         issuer=_clean(church.oidc_issuer),
@@ -132,6 +137,7 @@ def database_oidc_config(session: Session, settings: HeraldSettings) -> OIDCRunt
         platform_org_id=_clean(church.oidc_platform_org_id),
         platform_api_url=_clean(church.oidc_platform_api_url),
         source="database",
+        configuration_error=configuration_error,
     )
 
 

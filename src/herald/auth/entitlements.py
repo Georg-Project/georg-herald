@@ -106,6 +106,10 @@ class EntitlementClient:
     def current(self, now: float | None = None) -> Entitlement:
         """Return the current entitlement; zero network calls in standalone mode."""
         config = self._config()
+        if config.provider == "georg" and (
+            config.configuration_error or not config.platform_enabled
+        ):
+            return Entitlement.from_status(EntitlementStatus.UNKNOWN)
         if not config.platform_enabled:
             return Entitlement.from_status(EntitlementStatus.STANDALONE)
         current = time.time() if now is None else now

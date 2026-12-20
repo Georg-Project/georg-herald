@@ -710,3 +710,36 @@ def test_entitlement_cache_does_not_cross_georg_organizations(monkeypatch) -> No
     current_org["value"] = "org-b"
     assert client.current().status is EntitlementStatus.SUSPENDED
     assert len(calls) == 2
+
+
+def test_undecryptable_georg_secret_fails_closed_instead_of_standalone(tmp_path: Path) -> None:
+    from herald.auth.entitlements import EntitlementClient, EntitlementStatus
+
+    settings = HeraldSettings(
+        database_url=f"sqlite:///{tmp_path}/corrupt.db",
+        data_dir=tmp_path / "data",
+        secret_key=SECRET,
+    )
+    app = create_app(settings)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            ChurchSettings(
+                church_name="Test Church",
+                oidc_provider="georg",
+                oidc_issuer=ISSUER,
+                oidc_client_id=CLIENT_ID,
+                oidc_client_secret_enc=SecretBox("different-secret").encrypt("secret"),
+                oidc_platform_org_id="org-stpaul",
+                oidc_platform_api_url="https://api.example.org",
+            )
+        )
+        session.commit()
+
+    config = resolve_oidc_config(settings, factory)
+    assert config.provider == "georg"
+    assert config.configuration_error
+    assert not config.enabled
+    entitlement = EntitlementClient(settings, runtime_config_resolver=lambda: config).current()
+    assert entitlement.status is EntitlementStatus.UNKNOWN
+    assert not entitlement.can_send_blasts
