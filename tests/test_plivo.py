@@ -256,3 +256,52 @@ async def test_list_inbound_messages_paginates_and_sorts() -> None:
     assert "message_time__gt=2026-12-01+" in requests[0] or "message_time__gt=2026-12-01%20" in requests[0]
     assert records[0].message_uuid == "m-20"
     assert records[-1].message_uuid == "m-0"
+
+
+async def test_list_inbound_messages_fetches_detail_when_list_omits_text() -> None:
+    detail_requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/Message/m-detail/"):
+            detail_requests.append(str(request.url))
+            return httpx.Response(200, json={"text": "STOP"})
+        return httpx.Response(
+            200,
+            json={
+                "objects": [
+                    {
+                        "message_uuid": "m-detail",
+                        "from_number": SYNTHETIC_PHONE,
+                        "message_time": "2026-12-01 12:00:00",
+                    }
+                ]
+            },
+        )
+
+    provider = make_provider(handler)
+    records = await provider.list_inbound_messages(datetime(2026, 11, 30, tzinfo=UTC))
+    assert len(records) == 1
+    assert records[0].text == "STOP"
+    assert detail_requests
+
+
+async def test_list_inbound_messages_fails_closed_when_content_unavailable() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/Message/m-missing/" in request.url.path:
+            return httpx.Response(200, json={"message_uuid": "m-missing"})
+        return httpx.Response(
+            200,
+            json={
+                "objects": [
+                    {
+                        "message_uuid": "m-missing",
+                        "from_number": SYNTHETIC_PHONE,
+                        "message_time": "2026-12-01 12:00:00",
+                    }
+                ]
+            },
+        )
+
+    provider = make_provider(handler)
+    with pytest.raises(ValueError, match="content is unavailable"):
+        await provider.list_inbound_messages(datetime(2026, 11, 30, tzinfo=UTC))

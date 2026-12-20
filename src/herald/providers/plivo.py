@@ -130,6 +130,27 @@ class ByoPlivoProvider:
         message_uuid = str(uuids[0]) if isinstance(uuids, list) and uuids else str(uuids)
         return SmsResult(message_uuid=message_uuid)
 
+    @staticmethod
+    def _extract_message_text(item: dict[str, object]) -> str | None:
+        for key in ("text", "message_text", "body", "message"):
+            value = item.get(key)
+            if value is not None:
+                return str(value)
+        return None
+
+    async def _inbound_message_text(self, item: dict[str, object]) -> str:
+        text = self._extract_message_text(item)
+        message_uuid = str(item.get("message_uuid") or "")
+        if text is None and message_uuid:
+            response = await self._client.get(self._url(f"Message/{message_uuid}/"))
+            response.raise_for_status()
+            detail = response.json()
+            if isinstance(detail, dict):
+                text = self._extract_message_text(detail)
+        if text is None:
+            raise ValueError("inbound Plivo message content is unavailable")
+        return text
+
     async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
         """List inbound SMS newer than ``since``, following Plivo offset pagination."""
         records: list[InboundSmsRecord] = []
@@ -161,12 +182,13 @@ class ByoPlivoProvider:
                     continue
                 if message_time.tzinfo is None:
                     message_time = message_time.replace(tzinfo=UTC)
+                message_uuid = str(item.get("message_uuid") or "")
                 records.append(
                     InboundSmsRecord(
                         from_number=str(item.get("from_number") or item.get("from") or ""),
-                        text=str(item.get("text") or ""),
+                        text=await self._inbound_message_text(item),
                         message_time=message_time,
-                        message_uuid=str(item.get("message_uuid") or ""),
+                        message_uuid=message_uuid,
                     )
                 )
             if len(objects) < limit:
