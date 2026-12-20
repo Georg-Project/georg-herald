@@ -260,7 +260,11 @@ class _Response:
 
 
 def _install_fake_idp(
-    monkeypatch, private_key, jwk: dict, extra_claims=None, expected_secret="client-secret+with space"
+    monkeypatch,
+    private_key,
+    jwk: dict,
+    extra_claims=None,
+    expected_secret="client-secret+with space",
 ) -> None:
     discovery = {
         "authorization_endpoint": f"{ISSUER}/authorize",
