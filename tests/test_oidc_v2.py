@@ -6,7 +6,7 @@ import base64
 import json
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -259,7 +259,9 @@ class _Response:
         return None
 
 
-def _install_fake_idp(monkeypatch, private_key, jwk: dict, extra_claims=None) -> None:
+def _install_fake_idp(
+    monkeypatch, private_key, jwk: dict, extra_claims=None, expected_secret="client-secret+with space"
+) -> None:
     discovery = {
         "authorization_endpoint": f"{ISSUER}/authorize",
         "token_endpoint": f"{ISSUER}/token",
@@ -288,7 +290,7 @@ def _install_fake_idp(monkeypatch, private_key, jwk: dict, extra_claims=None) ->
             assert "client_secret" not in data
             assert headers is not None
             basic = base64.b64decode(headers["Authorization"].removeprefix("Basic ")).decode()
-            assert basic == "herald-custom:client-secret%2Bwith+space"
+            assert basic == f"herald-custom:{quote_plus(expected_secret, safe='')}"
             assert data["code_verifier"]
             token_holder["data"] = dict(data)
             claims = _claims(nonce=token_holder["nonce"])
@@ -622,6 +624,7 @@ def test_georg_oidc_e2e_login_maps_platform_role(tmp_path: Path, monkeypatch, rs
         private_key,
         jwk,
         extra_claims={"org_id": "org-stpaul", "org_role": "admin"},
+        expected_secret="client-secret",
     )
     settings = HeraldSettings(
         database_url=f"sqlite:///{tmp_path}/georg.db",
