@@ -532,7 +532,7 @@ def create_ui_router(
                 blasts=blasts,
                 flash=None,
                 onboarding=onboarding,
-                sms_webhook_url=f"{settings.base_url}/webhooks/plivo/sms/inbound",
+                sms_webhook_url=f"{settings.base_url.rstrip('/')}/webhooks/plivo/sms/inbound",
             ),
         )
 
@@ -553,6 +553,8 @@ def create_ui_router(
             verify_csrf_or_403(request, csrf_token)
         except PermissionError:
             return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
         with session_factory() as session:
             church = get_church(session)
             if church is None:
@@ -577,6 +579,8 @@ def create_ui_router(
             verify_csrf_or_403(request, csrf_token)
         except PermissionError:
             return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
         with session_factory() as session:
             church = get_church(session)
             if church is None:

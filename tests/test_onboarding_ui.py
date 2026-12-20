@@ -315,3 +315,64 @@ def test_checklist_links_to_day1_surfaces(env) -> None:
     assert "/settings#plivo" in page.text
     assert "/blasts/new" in page.text
     assert "/audio" in page.text
+
+
+def test_sender_sees_checklist_without_settings_links(env) -> None:
+    _s, _a, client, _t, _f = env
+    login(client, "sender@example.org", "sender-password-1")
+    page = client.get("/")
+    assert "Day-1 setup checklist" in page.text
+    # /settings is admin-only; senders must not be linked to a 403 page.
+    assert "/settings#plivo" not in page.text
+    assert 'href="/settings"' not in page.text
+
+
+def test_dismiss_blocked_when_entitlement_suspended(tmp_path: Path) -> None:
+    from herald.auth.entitlements import EntitlementClient, EntitlementStatus
+
+    class FlipClient(EntitlementClient):
+        def __init__(self) -> None:
+            self.suspended = False
+
+        def current(self):  # type: ignore[override]
+            status = (
+                EntitlementStatus.SUSPENDED if self.suspended else EntitlementStatus.STANDALONE
+            )
+            from herald.auth.entitlements import Entitlement
+
+            return Entitlement.from_status(status)
+
+    settings = HeraldSettings(
+        database_url=f"sqlite:///{tmp_path}/susp.db",
+        data_dir=tmp_path / "data",
+        secret_key=SECRET,
+        base_url="http://herald.test",
+    )
+    flip = FlipClient()
+    app = create_app(
+        settings,
+        telephony_factory=lambda: MockTelephonyProvider(),
+        audio_runner=FakeRunner(),
+        entitlement_client=flip,
+    )
+    client = TestClient(app, follow_redirects=False)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            User(
+                email="admin@example.org",
+                password_hash=hash_password("admin-password-1"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+        )
+        session.add(ChurchSettings(church_name="Test Church"))
+        session.commit()
+
+    login_admin(client)
+    token = csrf(client)
+    assert client.post("/onboarding/dismiss", data={"csrf_token": token}).status_code == 303
+
+    flip.suspended = True
+    assert client.post("/onboarding/reopen", data={"csrf_token": token}).status_code == 403
+    assert client.post("/onboarding/dismiss", data={"csrf_token": token}).status_code == 403

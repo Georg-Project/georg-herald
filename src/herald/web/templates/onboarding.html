@@ -40,15 +40,15 @@
     <li class="{% if onboarding.plivo_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.plivo_configured %}&#10003;{% endif %}</span>
       <span>Enter your BYO Plivo credentials (Auth ID &amp; Auth Token)</span>
-      <a href="/settings#plivo">Open Settings</a>
+      {% if user.role.value == 'admin' %}<a href="/settings#plivo">Open Settings</a>{% endif %}
     </li>
     <li class="{% if onboarding.caller_id_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.caller_id_configured %}&#10003;{% endif %}</span>
       <span>Verify your caller ID / DID and paste the inbound SMS webhook into the Plivo console</span>
-      <a href="/settings">Open Settings</a>
+      {% if user.role.value == 'admin' %}<a href="/settings">Open Settings</a>{% endif %}
       <span class="webhook-copy">
         <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Plivo inbound SMS webhook URL" class="webhook-url">
-        <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.dataset.copy);this.textContent='Copied';">Copy webhook URL</button>
+        <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="if(navigator.clipboard){navigator.clipboard.writeText(this.dataset.copy).then(()=>{this.textContent='Copied';}).catch(()=>{this.textContent='Copy failed — use the text field';});}else{this.textContent='Use the text field to copy';}">Copy webhook URL</button>
       </span>
     </li>
     <li class="{% if onboarding.contacts_imported %}done{% endif %}">

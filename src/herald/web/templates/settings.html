@@ -94,7 +94,7 @@
   <label>Inbound SMS webhook URL — paste this into your Plivo console</label>
   <div class="webhook-copy">
     <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Plivo inbound SMS webhook URL" class="webhook-url">
-    <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.dataset.copy);this.textContent='Copied';">Copy webhook URL</button>
+    <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="if(navigator.clipboard){navigator.clipboard.writeText(this.dataset.copy).then(()=>{this.textContent='Copied';}).catch(()=>{this.textContent='Copy failed — use the text field';});}else{this.textContent='Use the text field to copy';}">Copy webhook URL</button>
   </div>
   <div class="actions">
     <button type="submit" name="action" value="check_10dlc" class="secondary">Check 10DLC Readiness</button>
