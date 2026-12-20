@@ -241,16 +241,18 @@ async def test_list_inbound_messages_paginates_and_sorts() -> None:
         requests.append(str(request.url))
         offset = int(request.url.params.get("offset", "0"))
         if offset == 0:
-            objects = [message(index, 200 - index) for index in range(200)]
+            objects = [message(index, 20 - index) for index in range(20)]
         else:
-            objects = [message(200, 1)]
+            objects = [message(20, 0)]
         return httpx.Response(200, json={"objects": objects})
 
     provider = make_provider(handler)
     records = await provider.list_inbound_messages(datetime(2026, 12, 1, tzinfo=UTC))
-    assert len(records) == 201
+    assert len(records) == 21
     assert len(requests) == 2
     assert "message_direction=inbound" in requests[0]
-    assert "offset=200" in requests[1]
-    assert records[0].message_uuid == "m-199"
+    assert "offset=20" in requests[1]
+    assert "limit=20" in requests[0]
+    assert "message_time__gt=2026-12-01+" in requests[0] or "message_time__gt=2026-12-01%20" in requests[0]
+    assert records[0].message_uuid == "m-20"
     assert records[-1].message_uuid == "m-0"

@@ -133,7 +133,7 @@ class ByoPlivoProvider:
     async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
         """List inbound SMS newer than ``since``, following Plivo offset pagination."""
         records: list[InboundSmsRecord] = []
-        limit = 200
+        limit = 20  # Plivo List Messages maximum page size
         offset = 0
         since_utc = since.astimezone(UTC) if since.tzinfo else since.replace(tzinfo=UTC)
         while True:
@@ -141,7 +141,7 @@ class ByoPlivoProvider:
                 self._url("Message/"),
                 params={
                     "message_direction": "inbound",
-                    "message_time__gt": since_utc.isoformat(),
+                    "message_time__gt": since_utc.strftime("%Y-%m-%d %H:%M:%S.%f"),
                     "limit": limit,
                     "offset": offset,
                 },
