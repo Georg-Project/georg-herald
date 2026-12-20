@@ -57,11 +57,14 @@ def add_church(factory, secret_key: str) -> None:
         session.commit()
 
 
-def record(when: datetime, uuid: str, phone: str = PHONE) -> DndBlockedSmsRecord:
+def record(
+    when: datetime, uuid: str, phone: str = PHONE, sender: str = ""
+) -> DndBlockedSmsRecord:
     return DndBlockedSmsRecord(
         to_number=phone,
         message_time=when,
         message_uuid=uuid,
+        from_number=sender,
     )
 
 
@@ -109,8 +112,39 @@ async def test_old_dnd_block_does_not_undo_later_removal(tmp_path: Path) -> None
     engine.dispose()
 
 
+async def test_reconcile_ignores_blocks_from_other_senders(tmp_path: Path) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    add_church(factory, settings.secret_key)
+
+    class UnfilteredProvider(MockTelephonyProvider):
+        async def list_dnd_blocked_messages(
+            self, since: datetime, from_number: str | None = None
+        ) -> list[DndBlockedSmsRecord]:
+            return sorted(
+                self.dnd_blocked_messages,
+                key=lambda item: (item.message_time, item.message_uuid),
+            )
+
+    telephony = UnfilteredProvider()
+    blocked_at = datetime.now(UTC) - timedelta(days=1)
+    telephony.dnd_blocked_messages = [
+        record(blocked_at, "other-sender", sender="+12025550199")
+    ]
+    with factory() as session:
+        result = await reconcile_dnd_blocked_sms(session, settings, telephony)
+        session.commit()
+        assert result.fetched_count == 1
+        assert result.applied_count == 0
+        assert not DncService(settings.secret_key).is_opted_out(
+            session, PHONE, BlastChannel.SMS
+        )
+    engine.dispose()
+
+
 class FailingReconcileProvider(MockTelephonyProvider):
-    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
         raise RuntimeError("plivo unavailable")
 
 
@@ -276,7 +310,9 @@ async def test_sms_blast_does_not_override_cancel_during_reconciliation(tmp_path
     class CancellingReconcileProvider(MockTelephonyProvider):
         blast_id = ""
 
-        async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
+        async def list_dnd_blocked_messages(
+            self, since: datetime, from_number: str | None = None
+        ) -> list[DndBlockedSmsRecord]:
             with factory() as other_session:
                 await orchestrator.cancel_blast(other_session, self.blast_id, self)
                 other_session.commit()

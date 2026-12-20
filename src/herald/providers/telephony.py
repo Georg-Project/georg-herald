@@ -19,6 +19,7 @@ class DndBlockedSmsRecord:
     to_number: str
     message_time: datetime
     message_uuid: str = ""
+    from_number: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,9 @@ class TelephonyProvider(Protocol):
 
     async def send_sms(self, to_e164: str, from_number: str, body: str) -> SmsResult: ...
 
-    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]: ...
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]: ...
 
     async def initiate_caller_id_verification(
         self, phone_e164: str
@@ -116,9 +119,20 @@ class MockTelephonyProvider:
         self.messages.append({"to": to_e164, "from": from_number, "body": body})
         return SmsResult(message_uuid=message_uuid)
 
-    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
         return sorted(
-            (record for record in self.dnd_blocked_messages if record.message_time > since),
+            (
+                record
+                for record in self.dnd_blocked_messages
+                if record.message_time > since
+                and (
+                    from_number is None
+                    or not record.from_number
+                    or record.from_number.lstrip("+") == from_number.lstrip("+")
+                )
+            ),
             key=lambda record: (record.message_time, record.message_uuid),
         )
 

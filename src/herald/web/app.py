@@ -116,8 +116,10 @@ class LazyPlivoProvider:
             to_e164, from_number, body, status_callback_url=status_callback_url
         )
 
-    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
-        return await self._provider().list_dnd_blocked_messages(since)
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
+        return await self._provider().list_dnd_blocked_messages(since, from_number)
 
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"

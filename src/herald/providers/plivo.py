@@ -130,7 +130,9 @@ class ByoPlivoProvider:
         message_uuid = str(uuids[0]) if isinstance(uuids, list) and uuids else str(uuids)
         return SmsResult(message_uuid=message_uuid)
 
-    async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
+    async def list_dnd_blocked_messages(
+        self, since: datetime, from_number: str | None = None
+    ) -> list[DndBlockedSmsRecord]:
         """List outbound SMS blocked by Plivo DND (`error_code=200`)."""
         records: list[DndBlockedSmsRecord] = []
         limit = 20  # Plivo List Messages maximum page size
@@ -140,11 +142,16 @@ class ByoPlivoProvider:
             response = await self._client.get(
                 self._url("Message/"),
                 params={
-                    "message_direction": "outbound",
-                    "error_code": "200",
-                    "message_time__gt": since_utc.strftime("%Y-%m-%d %H:%M:%S.%f"),
-                    "limit": limit,
-                    "offset": offset,
+                    key: value
+                    for key, value in {
+                        "message_direction": "outbound",
+                        "error_code": "200",
+                        "message_time__gt": since_utc.strftime("%Y-%m-%d %H:%M:%S.%f"),
+                        "from_number": from_number,
+                        "limit": limit,
+                        "offset": offset,
+                    }.items()
+                    if value is not None
                 },
             )
             response.raise_for_status()
@@ -170,6 +177,7 @@ class ByoPlivoProvider:
                         to_number=to_number,
                         message_time=message_time,
                         message_uuid=str(item.get("message_uuid") or ""),
+                        from_number=str(item.get("from_number") or item.get("from") or ""),
                     )
                 )
             if len(objects) < limit:

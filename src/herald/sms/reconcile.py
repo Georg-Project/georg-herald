@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 from herald.config import HeraldSettings
 from herald.db.models import ChurchSettings, DncChannel, DncSource
 from herald.dnc.service import DncService
+from herald.ingestion.normalize import normalize_phone
 from herald.providers.telephony import TelephonyProvider
+from herald.security.crypto import SecretBox
 
 
 @dataclass(frozen=True)
@@ -57,8 +59,20 @@ async def reconcile_dnd_blocked_sms(
     if since.tzinfo is None:
         since = since.replace(tzinfo=UTC)
 
-    records = await telephony.list_dnd_blocked_messages(since)
+    sender = None
+    if church is not None and church.sms_from_number:
+        sender = SecretBox(settings.secret_key).decrypt(church.sms_from_number)
+    # Plivo MDRs commonly render numbers without the leading '+'; query with
+    # that form, then still defend locally because account-level listing is shared
+    # across senders and campaigns.
+    query_sender = sender.lstrip("+") if sender else None
+    records = await telephony.list_dnd_blocked_messages(since, query_sender)
     records = sorted(records, key=lambda record: (record.message_time, record.message_uuid))
+
+    def canonical(phone: str) -> str:
+        return normalize_phone(phone) or phone.lstrip("+")
+
+    canonical_sender = canonical(sender) if sender else None
     dnc = DncService(settings.secret_key)
     applied = 0
     latest = since
@@ -66,6 +80,12 @@ async def reconcile_dnd_blocked_sms(
         message_time = record.message_time
         if message_time.tzinfo is None:
             message_time = message_time.replace(tzinfo=UTC)
+        if (
+            canonical_sender is not None
+            and record.from_number
+            and canonical(record.from_number) != canonical_sender
+        ):
+            continue
         # A historical block must not undo a later UNSTOP/admin removal that was
         # already mirrored locally while Herald was awake.
         if dnc.removal_recorded_after(

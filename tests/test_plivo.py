@@ -280,3 +280,17 @@ async def test_list_dnd_blocked_messages_requires_recipient() -> None:
     provider = make_provider(handler)
     with pytest.raises(ValueError, match="missing its recipient"):
         await provider.list_dnd_blocked_messages(datetime(2026, 11, 30, tzinfo=UTC))
+
+
+async def test_list_dnd_blocked_messages_filters_sender() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"objects": []})
+
+    provider = make_provider(handler)
+    await provider.list_dnd_blocked_messages(
+        datetime(2026, 12, 1, tzinfo=UTC), from_number="12025550142"
+    )
+    assert "from_number=12025550142" in requests[0]
