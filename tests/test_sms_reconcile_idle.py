@@ -141,6 +141,73 @@ async def test_reconcile_ignores_blocks_from_other_senders(tmp_path: Path) -> No
     engine.dispose()
 
 
+async def test_sender_change_rescans_lookback_instead_of_old_watermark(
+    tmp_path: Path,
+) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    add_church(factory, settings.secret_key)
+    telephony = MockTelephonyProvider()
+    new_sender = CALLER[:-4] + "0199"
+    blocked_at = datetime.now(UTC) - timedelta(days=2)
+    telephony.dnd_blocked_messages = [
+        record(blocked_at, "new-sender-block", sender=new_sender)
+    ]
+    with factory() as session:
+        await reconcile_dnd_blocked_sms(session, settings, telephony)
+        session.commit()
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        church.sms_from_number = SecretBox(settings.secret_key).encrypt(new_sender)
+        session.commit()
+
+        result = await reconcile_dnd_blocked_sms(session, settings, telephony)
+        session.commit()
+        assert result.applied_count == 1
+        assert DncService(settings.secret_key).is_opted_out(
+            session, PHONE, BlastChannel.SMS
+        )
+    engine.dispose()
+
+
+async def test_preblast_reconciles_the_draft_sender(tmp_path: Path) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    add_church(factory, settings.secret_key)
+    orchestrator = BlastOrchestrator(settings)
+    draft_sender = CALLER[:-4] + "0199"
+
+    class RecordingProvider(MockTelephonyProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sender_queries: list[str | None] = []
+
+        async def list_dnd_blocked_messages(
+            self, since: datetime, from_number: str | None = None
+        ) -> list[DndBlockedSmsRecord]:
+            self.sender_queries.append(from_number)
+            return []
+
+    telephony = RecordingProvider()
+    with factory() as session:
+        blast = orchestrator.create_draft(
+            session,
+            "sms",
+            BlastChannel.SMS,
+            [
+                RecipientCandidate(
+                    display_name="A", phone_raw=PHONE, phone_type="mobile", source="test"
+                )
+            ],
+            draft_sender,
+            sms_body="hello",
+        )
+        session.commit()
+        preview = orchestrator.prepare_confirmation(session, blast.id)
+        await orchestrator.confirm_and_start(
+            session, blast.id, preview.confirmation_token, telephony, opt_in_attested=True
+        )
+        assert telephony.sender_queries == [draft_sender.lstrip("+")]
+    engine.dispose()
+
+
 class FailingReconcileProvider(MockTelephonyProvider):
     async def list_dnd_blocked_messages(
         self, since: datetime, from_number: str | None = None

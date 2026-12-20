@@ -100,5 +100,6 @@ def test_alembic_upgrades_existing_0002_database_to_head(tmp_path: Path) -> None
         }
     assert "oidc_client_secret_enc" in columns
     assert "last_sms_reconciled_at" in columns
+    assert "last_sms_reconcile_sender_hash" in columns
     assert provider == ("disabled",)
     engine.dispose()

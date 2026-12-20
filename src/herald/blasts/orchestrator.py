@@ -286,7 +286,10 @@ class BlastOrchestrator:
             # if this local mirror cannot be synchronized. Never expose provider
             # exception text because HTTP errors can contain credential-bearing URLs.
             try:
-                await reconcile_dnd_blocked_sms(session, self._settings, telephony)
+                blast_sender = self._box.decrypt(blast.caller_id) if blast.caller_id else None
+                await reconcile_dnd_blocked_sms(
+                    session, self._settings, telephony, sender_override=blast_sender
+                )
                 session.commit()
             except Exception as exc:
                 session.rollback()

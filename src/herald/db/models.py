@@ -125,6 +125,9 @@ class ChurchSettings(Base):
     last_sms_reconciled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    last_sms_reconcile_sender_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
     oidc_provider: Mapped[str] = mapped_column(String(16), default="disabled")
     oidc_issuer: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     oidc_client_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
