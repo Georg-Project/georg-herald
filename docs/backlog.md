@@ -46,6 +46,25 @@ All V1 slices (PRs #1–#6) are complete and merged as of the V1 release.
 - Unique per-call MPC room names and a dedicated voice test-call webhook with voicemail-restart and teardown
 - End-to-end test coverage of every UI flow with zero Georg Platform environment variables
 
+## Post-V1 hardening slices
+
+### PR 7 — Production Caddyfile CSP for recorder ✔ complete
+
+- Content-Security-Policy in `deploy/Caddyfile` permitting the in-browser recorder's inline scripts (`script-src 'self' 'unsafe-inline'`) and in-progress recording playback (`media-src 'self' blob:`), alongside HSTS, `nosniff`, frame denial, and referrer policy headers.
+
+### PR 8 — DEC-003 v2 OIDC provider selector ✔ complete
+
+- Three-mode identity-provider selector: `Disabled` (default) / `Georg` preset / `Custom OIDC URL`, configurable through environment variables or the encrypted Settings UI.
+- Environment variables take precedence over Settings UI values; explicit `HERALD_OIDC_PROVIDER` (including `disabled`) makes OIDC environment-managed; complete legacy `HERALD_PLATFORM_OIDC_*` configuration is treated as the Georg preset for backwards compatibility.
+- Custom OIDC: issuer discovery, Authorization Code + PKCE, `email_verified=true` required, optional single allowed email domain, existing local users matched by email keep their role, new users provision as `viewer` only.
+- Password-only break-glass recovery: a password-backed local admin can repair OIDC settings even when entitlement enforcement is otherwise read-only, without gaining unrelated mutation powers.
+
+### PR 9 — Self-hosted idle-shutdown watchdog and Plivo SMS DND reconciliation ✔ complete
+
+- `/healthz` idle-readiness fields (`idle_safe`, `active_blasts`, `in_flight_recipients`, `wedged_blasts`) and `python -m herald.idle_check`; `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds how long wedged work can hold a host awake.
+- Reference `deploy/idle-watchdog.sh` + systemd service/timer, hardened with consecutive-idle-check requirements, minimum-uptime grace, dry-run, and fail-safe (shutdown command unset by default). Georg-hosted Herald remains always-on and never installs it.
+- Plivo outbound `error_code == 200` (carrier-side DND block) handling: live status webhooks mirror blocked recipients into SMS DNC immediately; startup and pre-blast best-effort reconciliation paginate missed blocks since the sender-scoped `last_sms_reconciled_at` watermark so hosts may sleep without losing consent state (Plivo remains the enforcement layer while asleep).
+
 ## V2 roadmap
 
 ### Live Realm partner API

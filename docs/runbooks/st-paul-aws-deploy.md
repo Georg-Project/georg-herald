@@ -149,10 +149,30 @@ Always-on operation remains the simplest production choice. If power cost or hos
 
 ```bash
 sudo install -m 0755 deploy/idle-watchdog.sh /usr/local/sbin/herald-idle-watchdog
-sudo cp deploy/herald-idle-watchdog.service deploy/herald-idle-watchdog.timer /etc/systemd/system/
+sudo install -m 0644 deploy/herald-idle-watchdog.service deploy/herald-idle-watchdog.timer /etc/systemd/system/
 # edit the service to set HERALD_COMPOSE_DIR and HERALD_IDLE_SHUTDOWN_COMMAND
 sudo systemctl daemon-reload
+```
+
+Before enabling the timer, validate with a dry run — the watchdog logs what it would do without executing anything:
+
+```bash
+sudo HERALD_COMPOSE_DIR=/home/ubuntu/georg-herald/deploy \
+  HERALD_IDLE_DRY_RUN=1 /usr/local/sbin/herald-idle-watchdog --dry-run
+```
+
+The watchdog is hardened against premature shutdown:
+
+- **3 consecutive idle checks** (`HERALD_IDLE_REQUIRED_CHECKS`) are required before shutdown; any busy check or error resets the persisted counter to zero, so a transient gap between blasts cannot trigger shutdown.
+- **600 seconds minimum host uptime** (`HERALD_IDLE_MIN_UPTIME_SECONDS`) must elapse first, so a freshly booted host never powers off before you can log in and start a blast.
+- The check runs through `docker compose exec herald python -m herald.idle_check` by default; alternatively set `HERALD_IDLE_HEALTHZ_URL=http://127.0.0.1:8000/healthz` to poll the HTTP health endpoint's `"idle_safe": true` field. (On this deployment the container is only on the Compose internal network, so prefer the default docker exec form or expose the port locally first.)
+- Nothing is powered off unless `HERALD_IDLE_SHUTDOWN_COMMAND` (for example `systemctl poweroff`) is deliberately set in the service unit.
+
+Then enable:
+
+```bash
 sudo systemctl enable --now herald-idle-watchdog.timer
+journalctl -u herald-idle-watchdog.service   # inspect check history
 ```
 
 Do not enable this on Georg-hosted Herald. The default sanity timeout is 120 minutes and can be changed with `HERALD_IDLE_SANITY_TIMEOUT_MINUTES`.

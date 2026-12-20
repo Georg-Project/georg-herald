@@ -1,11 +1,32 @@
-# Optional reference systemd unit. Install only on self-hosted hosts that
-# intentionally use idle-shutdown; do not install for Georg-hosted always-on Herald.
+# Optional reference systemd unit for self-hosted Herald idle-shutdown.
+# Install ONLY on self-hosted hosts that intentionally use idle-shutdown;
+# do not install for Georg-hosted always-on Herald.
+#
+# Install:
+#   install -m 0755 deploy/idle-watchdog.sh /usr/local/sbin/herald-idle-watchdog
+#   install -m 0644 deploy/herald-idle-watchdog.service /etc/systemd/system/
+#   install -m 0644 deploy/herald-idle-watchdog.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now herald-idle-watchdog.timer
 [Unit]
 Description=Herald idle shutdown watchdog check
+Documentation=https://github.com/Georg-Project/georg-herald/blob/main/docs/runbooks/self-hosting.md
 
 [Service]
 Type=oneshot
 Environment=HERALD_COMPOSE_DIR=/opt/georg-herald/deploy
+# Optional: use an HTTP health endpoint instead of docker compose exec.
+# Environment=HERALD_IDLE_HEALTHZ_URL=http://127.0.0.1:8000/healthz
+# Optional tuning knobs (defaults shown):
+# Environment=HERALD_IDLE_REQUIRED_CHECKS=3
+# Environment=HERALD_IDLE_MIN_UPTIME_SECONDS=600
 # Deliberately choose the host's sleep/poweroff mechanism before enabling.
+# Until this is set the watchdog is fail-safe: it logs idle state but never
+# shuts down.
 # Environment=HERALD_IDLE_SHUTDOWN_COMMAND=systemctl poweroff
+# The consecutive-idle counter lives in /run/herald-idle-watchdog.count by
+# default. Deliberately NOT RuntimeDirectory: systemd removes a oneshot
+# service's runtime directory as soon as the unit deactivates, which would
+# erase the counter after every timer run. A flat file in /run (tmpfs) is
+# writable by this root service, persists across timer firings, and is still
+# correctly forgotten on reboot.
 ExecStart=/usr/local/sbin/herald-idle-watchdog

@@ -2,7 +2,9 @@
 
 Herald is a church phone and SMS broadcast application. It helps a church maintain recipient lists, record or upload announcements, respect a shared voice/SMS do-not-contact list, estimate cost before sending, and deliver voice or text broadcasts through Plivo.
 
-Herald is **standalone-first**: it runs as a single FastAPI application with SQLite and no external Georg services. OIDC single sign-on is optional: churches can choose the Georg Platform preset (with entitlement checks) or a custom OIDC issuer while retaining local break-glass authentication.
+Herald is **standalone-first**: it runs as a single FastAPI application with SQLite and no external Georg services. OIDC single sign-on is optional under `DEC-003` v2: churches can choose the Georg Platform preset (with entitlement checks) or a custom OIDC issuer while retaining local break-glass authentication.
+
+Under `DEC-004`, most churches are onboarded onto **Georg-hosted, always-on** Herald by the Georg operator; Herald in this repository is the same software and remains fully self-hostable. Self-hosted instances may optionally use the [idle-shutdown watchdog](docs/runbooks/self-hosting.md#availability-model-and-optional-idle-shutdown) to power the host off between blasts — never enabled by default and never used for Georg-hosted deployments.
 
 ## Quickstart
 
@@ -43,6 +45,7 @@ SQLite state is stored in the `./data` volume. See [the self-hosting runbook](do
 - [ADR 0002: ChMS adapter and Realm ingestion](docs/adr/0002-chms-adapter-and-realm-ingestion.md)
 - [ADR 0003: Standalone-first and Platform seam](docs/adr/0003-standalone-first-and-platform-seam.md)
 - [Self-hosting runbook](docs/runbooks/self-hosting.md)
+- [St. Paul AWS deploy runbook](docs/runbooks/st-paul-aws-deploy.md)
 - [Implementation backlog](docs/backlog.md)
 
 ## License
