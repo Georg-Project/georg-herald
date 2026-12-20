@@ -329,3 +329,50 @@ def test_idle_readiness_ignores_unsent_draft_recipients(tmp_path: Path) -> None:
         assert readiness.active_blasts == 0
         assert readiness.in_flight_recipients == 0
     engine.dispose()
+
+
+async def test_running_blast_is_visible_before_first_provider_send(tmp_path: Path) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    orchestrator = BlastOrchestrator(settings)
+
+    class ObservingProvider(MockTelephonyProvider):
+        observed_status = None
+
+        async def start_mpc_call(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            with factory() as other_session:
+                blast = other_session.execute(select(Blast)).scalar_one()
+                self.observed_status = blast.status
+            return await super().start_mpc_call(*args, **kwargs)
+
+    telephony = ObservingProvider()
+    with factory() as session:
+        from herald.db.models import AudioAsset, AudioSource
+
+        asset = AudioAsset(
+            title="a",
+            original_filename="a.mp3",
+            file_path="/tmp/a.mp3",
+            duration_seconds=1.0,
+            source=AudioSource.UPLOAD,
+        )
+        session.add(asset)
+        session.flush()
+        blast = orchestrator.create_draft(
+            session,
+            "voice",
+            BlastChannel.VOICE,
+            [
+                RecipientCandidate(
+                    display_name="A", phone_raw=PHONE, phone_type="mobile", source="test"
+                )
+            ],
+            CALLER,
+            audio_asset_id=asset.id,
+        )
+        session.commit()
+        preview = orchestrator.prepare_confirmation(session, blast.id)
+        await orchestrator.confirm_and_start(
+            session, blast.id, preview.confirmation_token, telephony
+        )
+        assert telephony.observed_status == BlastStatus.RUNNING
+    engine.dispose()

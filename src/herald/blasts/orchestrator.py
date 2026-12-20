@@ -299,7 +299,10 @@ class BlastOrchestrator:
         session.flush()
         blast.status = BlastStatus.RUNNING
         blast.started_at = datetime.now(UTC)
-        session.flush()
+        # Commit before the first provider call so concurrent watchdogs and
+        # webhook workers can see non-draft in-flight work. A crash after this
+        # point leaves a RUNNING blast for the sanity-timeout path to surface.
+        session.commit()
 
         caller_id = self._box.decrypt(blast.caller_id) if blast.caller_id else ""
         cap = (
