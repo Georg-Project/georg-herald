@@ -338,7 +338,7 @@ def test_custom_oidc_e2e_login_provisions_viewer_fail_closed(
     with factory() as session:
         user = session.execute(select(User).where(User.email == "person@example.org")).scalar_one()
         assert user.role is UserRole.VIEWER
-        assert user.oidc_sub == "custom-sub-1"
+        assert user.oidc_sub is None
 
 
 def test_custom_oidc_preserves_existing_local_admin_role(
@@ -366,6 +366,70 @@ def test_custom_oidc_preserves_existing_local_admin_role(
     with factory() as session:
         user = session.execute(select(User).where(User.email == "person@example.org")).scalar_one()
         assert user.role is UserRole.ADMIN
+
+
+def test_custom_oidc_does_not_match_subject_across_issuers(
+    custom_env, monkeypatch, rsa_keypair
+) -> None:
+    private_key, jwk = rsa_keypair
+    _install_fake_idp(monkeypatch, private_key, jwk)
+    _settings, _app, client, factory = custom_env
+    with factory() as session:
+        session.add(
+            User(
+                email="victim@example.org",
+                role=UserRole.ADMIN,
+                oidc_sub="custom-sub-1",
+                is_active=True,
+            )
+        )
+        session.commit()
+
+    start = client.get("/auth/oidc/login")
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    assert client.get(f"/auth/oidc/callback?code=auth-code&state={state}").status_code == 303
+    with factory() as session:
+        victim = session.execute(
+            select(User).where(User.email == "victim@example.org")
+        ).scalar_one()
+        assert victim.email == "victim@example.org"
+        person = session.execute(
+            select(User).where(User.email == "person@example.org")
+        ).scalar_one()
+        assert person.id != victim.id
+        assert person.role is UserRole.VIEWER
+
+
+def test_custom_oidc_matches_existing_email_case_insensitively(
+    custom_env, monkeypatch, rsa_keypair
+) -> None:
+    private_key, jwk = rsa_keypair
+    _install_fake_idp(monkeypatch, private_key, jwk)
+    _settings, _app, client, factory = custom_env
+    with factory() as session:
+        session.add(
+            User(
+                email="Person@Example.ORG",
+                password_hash=hash_password("local-password"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+        )
+        session.commit()
+
+    start = client.get("/auth/oidc/login")
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    assert client.get(f"/auth/oidc/callback?code=auth-code&state={state}").status_code == 303
+    with factory() as session:
+        users = list(
+            session.execute(
+                select(User).where(User.email.in_(["Person@Example.ORG", "person@example.org"]))
+            )
+            .scalars()
+            .all()
+        )
+        assert len(users) == 1
+        assert users[0].role is UserRole.ADMIN
 
 
 def test_settings_ui_persists_oidc_with_encrypted_secret(tmp_path: Path) -> None:

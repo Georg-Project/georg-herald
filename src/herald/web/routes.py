@@ -394,14 +394,21 @@ def create_ui_router(
         except (OIDCError, httpx.HTTPError, KeyError, ValueError):
             return Response(status_code=401, content="OIDC authentication failed")
 
-        email = str(claims.get("email") or "")
+        email = str(claims.get("email") or "").strip().lower()
         sub = str(claims.get("sub") or "")
         if not email or not sub:
             return Response(status_code=401, content="OIDC claims incomplete")
         with session_factory() as session:
-            user = session.execute(select(User).where(User.oidc_sub == sub)).scalar_one_or_none()
+            # Georg subjects are platform-scoped. Custom SSO must link by the
+            # verified email instead: subject values are not unique across
+            # independent issuers, so matching them would cross provider boundaries.
+            user = None
+            if config.provider == "georg":
+                user = session.execute(
+                    select(User).where(User.oidc_sub == sub)
+                ).scalar_one_or_none()
             email_user = session.execute(
-                select(User).where(User.email == email)
+                select(User).where(func.lower(User.email) == email)
             ).scalar_one_or_none()
             if user is not None and email_user is not None and user.id != email_user.id:
                 return Response(status_code=401, content="OIDC account conflict")
@@ -413,15 +420,16 @@ def create_ui_router(
                 # the platform claim mapping above.
                 user = User(
                     email=email,
-                    oidc_sub=sub,
+                    oidc_sub=sub if config.provider == "georg" else None,
                     role=role if role is not None else UserRole.VIEWER,
                     is_active=True,
                 )
                 session.add(user)
             else:
-                user.oidc_sub = sub
-                if config.provider == "georg" and role is not None:
-                    user.role = role
+                if config.provider == "georg":
+                    user.oidc_sub = sub
+                    if role is not None:
+                        user.role = role
                 # Custom OIDC deliberately preserves an existing local role.
             session.commit()
             session.refresh(user)
