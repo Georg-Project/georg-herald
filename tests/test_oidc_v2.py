@@ -498,6 +498,56 @@ def test_settings_ui_persists_oidc_with_encrypted_secret(tmp_path: Path) -> None
     assert f'value="{CLIENT_ID}"' in rendered.text
     assert "super-secret-client-value" not in rendered.text
     assert resolve_oidc_config(settings, factory).provider == "custom"
+
+    base_form = {
+        "csrf_token": csrf,
+        "action": "save",
+        "church_name": "Test Church",
+        "max_recipients_per_blast": "500",
+        "max_spend_usd_per_blast": "25",
+        "oidc_client_id": CLIENT_ID,
+        "oidc_allowed_domain": "example.org",
+    }
+    response = client.post(
+        "/settings",
+        data={
+            **base_form,
+            "oidc_provider": "custom",
+            "oidc_issuer": "https://replacement.example.org",
+            "oidc_client_secret": "",
+        },
+    )
+    assert response.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.oidc_client_secret_enc is None
+
+    response = client.post(
+        "/settings",
+        data={
+            **base_form,
+            "oidc_provider": "custom",
+            "oidc_issuer": "https://replacement.example.org",
+            "oidc_client_secret": "replacement-secret",
+        },
+    )
+    assert response.status_code == 303
+    response = client.post(
+        "/settings",
+        data={
+            **base_form,
+            "oidc_provider": "disabled",
+            "oidc_issuer": "https://replacement.example.org",
+            "oidc_client_secret": "",
+        },
+    )
+    assert response.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.oidc_provider == "disabled"
+        assert church.oidc_client_secret_enc is not None
+        assert SecretBox(SECRET).decrypt(church.oidc_client_secret_enc) == "replacement-secret"
+
     settings.oidc_provider = "disabled"
     assert resolve_oidc_config(settings, factory).provider == "disabled"
 

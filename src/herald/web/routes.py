@@ -637,15 +637,29 @@ def create_ui_router(
             provider = oidc_provider.strip().lower()
             if provider not in ("disabled", "georg", "custom"):
                 provider = "disabled"
+            new_oidc_issuer = oidc_issuer.strip() or None
+            new_oidc_client_id = oidc_client_id.strip() or None
+            previous_provider = church.oidc_provider or "disabled"
+            endpoint_changed = (
+                (church.oidc_issuer or None) != new_oidc_issuer
+                or (church.oidc_client_id or None) != new_oidc_client_id
+            )
+            active_provider_changed = (
+                previous_provider != provider
+                and previous_provider != "disabled"
+                and provider != "disabled"
+            )
             church.oidc_provider = provider
-            church.oidc_issuer = oidc_issuer.strip() or None
-            church.oidc_client_id = oidc_client_id.strip() or None
+            church.oidc_issuer = new_oidc_issuer
+            church.oidc_client_id = new_oidc_client_id
             church.oidc_allowed_domain = oidc_allowed_domain.strip().lower().lstrip("@") or None
             church.oidc_platform_org_id = oidc_platform_org_id.strip() or None
             church.oidc_platform_api_url = oidc_platform_api_url.strip() or None
             if oidc_client_secret.strip():
                 church.oidc_client_secret_enc = box.encrypt(oidc_client_secret.strip())
-            elif provider == "disabled":
+            elif endpoint_changed or active_provider_changed:
+                # A blank secret normally means "unchanged", but carrying it to
+                # a different issuer/client/provider would disclose it there.
                 church.oidc_client_secret_enc = None
             session.commit()
         return redirect("/settings")
