@@ -204,6 +204,10 @@ def test_idle_readiness_busy_quiescent_and_wedged(tmp_path: Path) -> None:
         assert readiness.in_flight_recipients == 1
 
         active.status = BlastStatus.COMPLETED
+        active_recipient = session.execute(
+            select(BlastRecipient).where(BlastRecipient.blast_id == active.id)
+        ).scalar_one()
+        active_recipient.status = RecipientStatus.COMPLETED
         session.flush()
         readiness = evaluate_idle_readiness(session, sanity_timeout_minutes=120, now=now)
         assert readiness.idle_safe
@@ -229,4 +233,33 @@ def test_idle_readiness_busy_quiescent_and_wedged(tmp_path: Path) -> None:
         readiness = evaluate_idle_readiness(session, sanity_timeout_minutes=120, now=now)
         assert readiness.idle_safe
         assert readiness.wedged_blasts == 1
+    engine.dispose()
+
+
+def test_idle_readiness_completed_blast_with_live_call_is_busy(tmp_path: Path) -> None:
+    _settings, engine, factory = make_env(tmp_path)
+    now = datetime.now(UTC)
+    with factory() as session:
+        blast = Blast(
+            title="dispatch finished",
+            channel=BlastChannel.VOICE,
+            status=BlastStatus.COMPLETED,
+            started_at=now - timedelta(minutes=2),
+            completed_at=now - timedelta(minutes=1),
+        )
+        session.add(blast)
+        session.flush()
+        session.add(
+            BlastRecipient(
+                blast_id=blast.id,
+                phone_hash="c" * 64,
+                phone_e164_enc=b"x",
+                status=RecipientStatus.ANSWERED,
+            )
+        )
+        session.flush()
+        readiness = evaluate_idle_readiness(session, sanity_timeout_minutes=120, now=now)
+        assert not readiness.idle_safe
+        assert readiness.active_blasts == 1
+        assert readiness.in_flight_recipients == 1
     engine.dispose()

@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 
 from herald.db.models import Blast, BlastRecipient, BlastStatus, RecipientStatus
 
-IN_FLIGHT_STATUSES = (RecipientStatus.QUEUED, RecipientStatus.DIALING)
+IN_FLIGHT_STATUSES = (
+    RecipientStatus.QUEUED,
+    RecipientStatus.DIALING,
+    RecipientStatus.ANSWERED,
+    RecipientStatus.VOICEMAIL_RESTARTED,
+)
 
 
 @dataclass(frozen=True)
@@ -37,33 +42,39 @@ def evaluate_idle_readiness(
     """
     current = now or datetime.now(UTC)
     cutoff = current - timedelta(minutes=sanity_timeout_minutes)
-    running_stmt = select(Blast).where(Blast.status == BlastStatus.RUNNING)
-    running = list(session.execute(running_stmt).scalars().all())
 
-    def blast_time(blast: Blast) -> datetime:
-        value = blast.started_at or blast.created_at
+    def aware(value: datetime) -> datetime:
         return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
-    fresh_ids = [blast.id for blast in running if blast_time(blast) >= cutoff]
-    wedged_ids = [blast.id for blast in running if blast_time(blast) < cutoff]
-    in_flight = 0
-    active_blasts: set[str] = set()
-    if fresh_ids:
-        count_stmt = (
-            select(BlastRecipient.blast_id, func.count())
-            .where(
-                BlastRecipient.blast_id.in_(fresh_ids),
-                BlastRecipient.status.in_(IN_FLIGHT_STATUSES),
-            )
-            .group_by(BlastRecipient.blast_id)
+    # A blast is marked COMPLETED when dispatch finishes queueing provider work,
+    # not when every call has hung up. Base readiness on recipient activity for
+    # every blast rather than only rows still marked RUNNING.
+    activity_stmt = (
+        select(
+            Blast,
+            func.count(BlastRecipient.id),
+            func.max(BlastRecipient.updated_at),
         )
-        for blast_id, count in session.execute(count_stmt).all():
-            if count:
-                active_blasts.add(str(blast_id))
-                in_flight += int(count)
+        .join(BlastRecipient, BlastRecipient.blast_id == Blast.id)
+        .where(BlastRecipient.status.in_(IN_FLIGHT_STATUSES))
+        .group_by(Blast.id)
+    )
+    in_flight = 0
+    active_blasts = 0
+    wedged_blasts = 0
+    for blast, count, latest_updated in session.execute(activity_stmt).all():
+        if blast.status == BlastStatus.RUNNING:
+            activity_time = aware(blast.started_at or blast.created_at)
+        else:
+            activity_time = aware(latest_updated or blast.completed_at or blast.created_at)
+        if activity_time >= cutoff:
+            active_blasts += 1
+            in_flight += int(count)
+        elif blast.status == BlastStatus.RUNNING:
+            wedged_blasts += 1
     return IdleReadiness(
-        idle_safe=not active_blasts,
-        active_blasts=len(active_blasts),
+        idle_safe=active_blasts == 0,
+        active_blasts=active_blasts,
         in_flight_recipients=in_flight,
-        wedged_blasts=len(wedged_ids),
+        wedged_blasts=wedged_blasts,
     )
