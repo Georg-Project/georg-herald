@@ -130,7 +130,7 @@ sudo systemctl enable --now herald-idle-watchdog.timer
 
 The watchdog runs one idle check per timer firing (every 5 minutes after a 10-minute post-boot delay) and layers these safety rails:
 
-- **Consecutive idle checks required.** `HERALD_IDLE_REQUIRED_CHECKS` (default 3) consecutive idle results are required before shutdown. The counter persists in `HERALD_IDLE_STATE_FILE` (default `/run/herald-idle-watchdog/idle.count`, created by the unit's `RuntimeDirectory=herald-idle-watchdog`) and resets to zero on any busy check or check error, so a single transient gap between blasts never triggers premature shutdown.
+- **Consecutive idle checks required.** `HERALD_IDLE_REQUIRED_CHECKS` (default 3) consecutive idle results are required before shutdown. The counter persists in `HERALD_IDLE_STATE_FILE` (default `/run/herald-idle-watchdog.count`, a flat file in tmpfs `/run` — deliberately not systemd `RuntimeDirectory`, which is removed every time a oneshot unit deactivates) and resets to zero on any busy check or check error, so a single transient gap between blasts never triggers premature shutdown.
 - **Minimum host uptime.** Shutdown is blocked until the host has been up at least `HERALD_IDLE_MIN_UPTIME_SECONDS` (default 600) per `/proc/uptime`, so a freshly booted host never powers off before an administrator can log in and start a blast.
 - **Fail-safe shutdown command.** Nothing is ever powered off unless `HERALD_IDLE_SHUTDOWN_COMMAND` is explicitly set (for example `systemctl poweroff`). Unset, the watchdog only logs idle-safe state.
 - **Dry-run validation.** `--dry-run` or `HERALD_IDLE_DRY_RUN=1` logs exactly what would happen without executing the shutdown command. Always validate a new installation this way first:

@@ -23,7 +23,7 @@
 #   HERALD_COMPOSE_FILES            compose file args (default "--env-file .env.prod -f docker-compose.prod.yml")
 #   HERALD_IDLE_HEALTHZ_URL         optional HTTP(S) health URL, e.g. http://127.0.0.1:8000/healthz
 #   HERALD_IDLE_REQUIRED_CHECKS     consecutive idle checks required (default 3)
-#   HERALD_IDLE_STATE_FILE          consecutive-idle counter file (default /run/herald-idle-watchdog/idle.count)
+#   HERALD_IDLE_STATE_FILE          consecutive-idle counter file (default /run/herald-idle-watchdog.count)
 #   HERALD_IDLE_MIN_UPTIME_SECONDS  minimum host uptime before shutdown (default 600)
 #   HERALD_IDLE_UPTIME_FILE         file to read uptime from (default /proc/uptime; testing only)
 #   HERALD_IDLE_SHUTDOWN_COMMAND    shutdown command, e.g. 'systemctl poweroff' (unset = never shuts down)
@@ -44,7 +44,7 @@ COMPOSE_DIR=${HERALD_COMPOSE_DIR:-/opt/georg-herald/deploy}
 COMPOSE_FILES=${HERALD_COMPOSE_FILES:---env-file .env.prod -f docker-compose.prod.yml}
 HEALTHZ_URL=${HERALD_IDLE_HEALTHZ_URL:-}
 REQUIRED_CHECKS=${HERALD_IDLE_REQUIRED_CHECKS:-3}
-STATE_FILE=${HERALD_IDLE_STATE_FILE:-/run/herald-idle-watchdog/idle.count}
+STATE_FILE=${HERALD_IDLE_STATE_FILE:-/run/herald-idle-watchdog.count}
 MIN_UPTIME=${HERALD_IDLE_MIN_UPTIME_SECONDS:-600}
 UPTIME_FILE=${HERALD_IDLE_UPTIME_FILE:-/proc/uptime}
 SHUTDOWN_COMMAND=${HERALD_IDLE_SHUTDOWN_COMMAND:-}

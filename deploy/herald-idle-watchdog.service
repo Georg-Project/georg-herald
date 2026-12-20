@@ -23,7 +23,10 @@ Environment=HERALD_COMPOSE_DIR=/opt/georg-herald/deploy
 # Until this is set the watchdog is fail-safe: it logs idle state but never
 # shuts down.
 # Environment=HERALD_IDLE_SHUTDOWN_COMMAND=systemctl poweroff
-# RuntimeDirectory creates /run/herald-idle-watchdog, the default location of
-# the consecutive-idle counter state file.
-RuntimeDirectory=herald-idle-watchdog
+# The consecutive-idle counter lives in /run/herald-idle-watchdog.count by
+# default. Deliberately NOT RuntimeDirectory: systemd removes a oneshot
+# service's runtime directory as soon as the unit deactivates, which would
+# erase the counter after every timer run. A flat file in /run (tmpfs) is
+# writable by this root service, persists across timer firings, and is still
+# correctly forgotten on reboot.
 ExecStart=/usr/local/sbin/herald-idle-watchdog
