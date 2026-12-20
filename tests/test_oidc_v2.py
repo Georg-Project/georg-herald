@@ -12,7 +12,12 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from herald.auth.oidc_config import OIDCRuntimeConfig, resolve_oidc_config
+from herald.auth.oidc_config import (
+    GEORG_OIDC_ISSUER,
+    GEORG_PLATFORM_API_URL,
+    OIDCRuntimeConfig,
+    resolve_oidc_config,
+)
 from herald.auth.passwords import hash_password
 from herald.auth.platform_oidc import JWKSCache, OIDCError, validate_oidc_id_token
 from herald.auth.sessions import SESSION_COOKIE_NAME, encode_session
@@ -136,6 +141,63 @@ def test_custom_oidc_allowed_domain_enforcement(rsa_keypair) -> None:
         )["sub"]
         == "custom-sub-1"
     )
+
+
+def test_georg_preset_defaults_to_canonical_issuer(tmp_path: Path) -> None:
+    assert GEORG_OIDC_ISSUER == "https://id.georg.church"
+    assert GEORG_PLATFORM_API_URL == "https://api.georg.church"
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/canon.db",
+        oidc_provider="georg",
+        oidc_client_id=CLIENT_ID,
+        platform_org_id="org-1",
+    )
+    config = resolve_oidc_config(settings)
+    assert config.provider == "georg"
+    assert config.issuer == "https://id.georg.church"
+    assert config.platform_api_url == "https://api.georg.church"
+    assert config.enabled
+    assert config.mode == "platform"
+
+
+def test_georg_preset_explicit_issuer_overrides_canonical_default(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/override.db",
+        oidc_provider="georg",
+        oidc_issuer=ISSUER,
+        oidc_client_id=CLIENT_ID,
+        platform_org_id="org-1",
+        platform_api_url="https://api.example.org",
+    )
+    config = resolve_oidc_config(settings)
+    assert config.issuer == ISSUER
+    assert config.platform_api_url == "https://api.example.org"
+
+
+def test_georg_preset_database_config_defaults_to_canonical_issuer(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/dbcanon.db",
+        data_dir=tmp_path / "data",
+    )
+    app = create_app(settings)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            ChurchSettings(
+                church_name="Test",
+                oidc_provider="georg",
+                oidc_client_id=CLIENT_ID,
+                oidc_platform_org_id="org-1",
+            )
+        )
+        session.commit()
+    config = resolve_oidc_config(settings, factory)
+    assert config.provider == "georg"
+    assert config.issuer == "https://id.georg.church"
+    assert config.platform_api_url == "https://api.georg.church"
 
 
 def test_custom_oidc_does_not_require_platform_fields() -> None:

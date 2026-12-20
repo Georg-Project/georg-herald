@@ -32,13 +32,14 @@
   </select>
   <div class="row">
     <div><label>Issuer URL</label>
-    <input type="url" name="oidc_issuer" value="{{ (church.oidc_issuer or '') if church else '' }}" placeholder="https://accounts.example.com"></div>
+    <input type="url" name="oidc_issuer" value="{{ (church.oidc_issuer or '') if church else '' }}" placeholder="https://id.georg.church"></div>
     <div><label>Client ID</label>
     <input type="text" name="oidc_client_id" value="{{ (church.oidc_client_id or '') if church else '' }}" autocomplete="off"></div>
   </div>
   <label>Client secret {% if church and church.oidc_client_secret_enc %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="oidc_client_secret" placeholder="{{ '(unchanged)' if church and church.oidc_client_secret_enc else '' }}" autocomplete="new-password">
   <p class="muted">The client secret is encrypted at rest and never displayed after saving.</p>
+  <p class="muted">For the Georg preset, the issuer defaults to the canonical <code>https://id.georg.church</code> and the Platform API to <code>https://api.georg.church</code> when left blank. Custom OIDC providers must set an explicit issuer.</p>
   <div class="row">
     <div><label>Allowed email domain (custom OIDC, optional)</label>
     <input type="text" name="oidc_allowed_domain" value="{{ (church.oidc_allowed_domain or '') if church else '' }}" placeholder="example.org"></div>
@@ -46,7 +47,7 @@
     <input type="text" name="oidc_platform_org_id" value="{{ (church.oidc_platform_org_id or '') if church else '' }}" autocomplete="off"></div>
   </div>
   <label>Georg Platform API URL</label>
-  <input type="url" name="oidc_platform_api_url" value="{{ (church.oidc_platform_api_url or '') if church else '' }}" placeholder="https://api.georg.example">
+  <input type="url" name="oidc_platform_api_url" value="{{ (church.oidc_platform_api_url or '') if church else '' }}" placeholder="https://api.georg.church">
   <label>Callback URL (read-only)</label>
   <input type="text" value="{{ oidc_callback_url }}" readonly onclick="this.select()">
 </div>
