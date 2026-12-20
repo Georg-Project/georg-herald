@@ -6,7 +6,7 @@ Herald is a self-contained church phone and SMS broadcast application. A church 
 
 ### FastAPI application
 
-The application is a Python 3.12 FastAPI service with server-rendered Jinja2 administrative UI. It owns authentication, settings, recipient imports, audio management, blast composition/confirmation, webhook ingestion, status views, and DNC management. `/healthz` exposes boot status and whether the instance is operating in `standalone` or `platform` mode.
+The application is a Python 3.12 FastAPI service with server-rendered Jinja2 administrative UI. It owns authentication, settings, recipient imports, audio management, blast composition/confirmation, webhook ingestion, status views, and DNC management. `/healthz` exposes boot status, whether the instance is operating in `standalone` or `platform` mode, and idle-shutdown readiness fields (`idle_safe`, `active_blasts`, `in_flight_recipients`, and `wedged_blasts`).
 
 ### SQLite WAL database
 
@@ -22,7 +22,7 @@ Voice delivery uses Plivo Multiparty Call (MPC) as the primary mechanism. Calls 
 
 ### Plivo SMS engine
 
-SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list.
+SMS uses the same provider seam and recipient pipeline. Before send, Herald estimates GSM-7/UCS-2 segmentation and cost, checks configured spend caps, and gates US sending on A2P 10DLC readiness. Plivo inbound `STOP` and `UNSTOP` webhooks are mirrored into the shared channel-aware DNC list. For self-hosted deployments that may sleep, Herald also paginates Plivo inbound message history at startup and immediately before confirming an SMS blast, applying keyword outcomes in chronological order and advancing `last_sms_reconciled_at` atomically with those DNC changes. SMS blast dispatch fails closed if reconciliation fails while Plivo SMS is configured.
 
 ### ChMS ingestion
 
@@ -45,6 +45,12 @@ OIDC integration is opt-in under `DEC-003` v2 and is disabled by default. Admini
 The Georg preset pins the configured `org_id`; tokens for another organization are rejected. Herald queries `GET /v1/orgs/{org_id}/entitlements/herald` fail-closed, maps only recognized Platform roles, and uses RP-Initiated Logout where supported. A `suspended` entitlement means read-only access plus DNC export; it must not permit sending or destructive changes. Custom OIDC requires `email_verified=true`, optionally enforces one email domain, preserves existing local roles, and provisions new users only as viewers. Custom mode remains `standalone` and performs no Platform entitlement dependency.
 
 Paid hosting orchestration, billing, metered spend caps, and Georg-managed Plivo sub-accounts remain external to this public AGPL repository. The telephony protocol is the seam that can later admit an externally managed provider implementation without coupling core blast logic to Platform.
+
+## Georg-hosted versus self-hosted availability
+
+Georg-hosted Herald is operated **always-on** for instant responsiveness and uninterrupted provider webhooks. The optional idle-shutdown mechanism is for self-hosted installations only.
+
+A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale `RUNNING` blast has recipients in `QUEUED` or `DIALING`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not miss SMS consent state permanently because startup and pre-blast Plivo reconciliation pull inbound `STOP`/`UNSTOP` history before further SMS sends.
 
 ## PII minimization and data protection
 

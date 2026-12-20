@@ -29,7 +29,7 @@ The selected mode is stored as `caller_id_attestation` (`plivo_did`, `verified_e
 
 ### SMS
 
-Use Plivo SMS in V1. Before confirmation, Herald estimates GSM-7 versus UCS-2 encoding, segment count, and approximate cost. Planning assumes roughly $0.011–$0.012 per segment including carrier surcharges, but actual provider pricing is reconciled where available. SMS `STOP` and `UNSTOP` callbacks are mirrored into the shared channel-aware DNC list. The UI gates US A2P sending on 10DLC readiness rather than treating an unregistered sender as production-ready.
+Use Plivo SMS in V1. Before confirmation, Herald estimates GSM-7 versus UCS-2 encoding, segment count, and approximate cost. Planning assumes roughly $0.011–$0.012 per segment including carrier surcharges, but actual provider pricing is reconciled where available. SMS `STOP` and `UNSTOP` callbacks are mirrored into the shared channel-aware DNC list. Because self-hosted Herald may be asleep when a reply arrives, the provider seam also exposes paginated inbound-message listing. Herald reconciles missed keyword messages on startup and immediately before each SMS blast, applies them chronologically, persists a reconciliation watermark atomically, and fails SMS blast dispatch closed if reconciliation cannot complete. The UI gates US A2P sending on 10DLC readiness rather than treating an unregistered sender as production-ready.
 
 ### Provider seam
 
@@ -41,4 +41,5 @@ All telephony access goes through `TelephonyProvider`: MPC lifecycle, audio play
 - Voicemail restart behavior is heuristic; early-window and restart caps limit repeated or late audio restarts.
 - Churches must choose between strongest attestation with a Plivo DID and familiarity with a verified existing number.
 - SMS cost remains an estimate until provider billing data is reconciled.
+- Georg-hosted Herald remains always-on; optional idle-shutdown is limited to self-hosted deployments and uses a sanity timeout so wedged blasts cannot block sleep forever.
 - Provider-specific types and credentials must not leak outside the telephony adapter.

@@ -7,6 +7,7 @@
    - `HERALD_SECRET_KEY`: a long random value used for encryption and URL signing. Back it up with the database; losing it makes encrypted credentials and phone fields unreadable.
    - `HERALD_BASE_URL`: the public HTTPS URL Plivo can reach, for example `https://herald.example.org`.
    - optionally `HERALD_DATABASE_URL` and `HERALD_DATA_DIR` if not using defaults.
+   - optionally `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) and `HERALD_SMS_RECONCILE_LOOKBACK_DAYS` (default 30).
 3. Start the service:
 
 ```bash
@@ -99,6 +100,21 @@ Custom OIDC users do not become administrators automatically. If the verified em
 Environment variables take precedence over the Settings UI. Setting `HERALD_OIDC_PROVIDER` to any value, including `disabled`, makes OIDC environment-managed. If `HERALD_OIDC_PROVIDER` is absent but the legacy v1 Platform variables are complete, Herald treats them as the Georg preset for backwards compatibility. Otherwise Herald uses the configuration saved in Settings.
 
 Client secrets entered in Settings are encrypted at rest with the deployment `HERALD_SECRET_KEY`; they are write-only in the UI and must never be pasted into tickets, logs, or documentation. Leaving the secret field blank preserves the currently saved secret.
+
+## Availability model and optional idle-shutdown
+
+Georg-hosted Herald is always-on. Self-hosted Herald may optionally use idle-shutdown because it is normally idle, but this is host policy rather than an application default.
+
+Readiness is available in two forms:
+
+```bash
+python -m herald.idle_check   # exit 0 = safe to sleep, 1 = busy
+curl -fsS http://localhost:8000/healthz
+```
+
+A host is safe only when no non-stale `RUNNING` blast has `QUEUED` or `DIALING` recipients. Work older than `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` is reported as wedged but does not hold the host awake forever. `deploy/idle-watchdog.sh`, `deploy/herald-idle-watchdog.service`, and `deploy/herald-idle-watchdog.timer` are reference implementations only: they are off unless the operator deliberately installs them and sets `HERALD_IDLE_SHUTDOWN_COMMAND`.
+
+When SMS is enabled, sleeping does not require an additional webhook queue. On startup Herald pulls Plivo inbound messages since `last_sms_reconciled_at` (or the configured first-run lookback), mirrors `STOP`/`UNSTOP` into DNC in chronological order, and atomically advances the watermark. It repeats reconciliation immediately before dispatching an SMS blast; if Plivo SMS is configured and reconciliation fails, the blast does not start. Voice-only blasts are unaffected.
 
 ## Backup and restore
 

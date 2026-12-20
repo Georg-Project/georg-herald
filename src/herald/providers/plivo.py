@@ -6,11 +6,13 @@ import base64
 import hashlib
 import hmac
 import uuid
+from datetime import UTC, datetime
 
 import httpx
 
 from herald.providers.telephony import (
     CallerIdVerificationResult,
+    InboundSmsRecord,
     MpcCallResult,
     SmsResult,
     TenDlcReadiness,
@@ -127,6 +129,50 @@ class ByoPlivoProvider:
         uuids = data.get("message_uuid") or []
         message_uuid = str(uuids[0]) if isinstance(uuids, list) and uuids else str(uuids)
         return SmsResult(message_uuid=message_uuid)
+
+    async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
+        """List inbound SMS newer than ``since``, following Plivo offset pagination."""
+        records: list[InboundSmsRecord] = []
+        limit = 200
+        offset = 0
+        since_utc = since.astimezone(UTC) if since.tzinfo else since.replace(tzinfo=UTC)
+        while True:
+            response = await self._client.get(
+                self._url("Message/"),
+                params={
+                    "message_direction": "inbound",
+                    "message_time__gt": since_utc.isoformat(),
+                    "limit": limit,
+                    "offset": offset,
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
+            objects = data.get("objects") or []
+            if not isinstance(objects, list):
+                break
+            for item in objects:
+                if not isinstance(item, dict):
+                    continue
+                raw_time = str(item.get("message_time") or "")
+                try:
+                    message_time = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if message_time.tzinfo is None:
+                    message_time = message_time.replace(tzinfo=UTC)
+                records.append(
+                    InboundSmsRecord(
+                        from_number=str(item.get("from_number") or item.get("from") or ""),
+                        text=str(item.get("text") or ""),
+                        message_time=message_time,
+                        message_uuid=str(item.get("message_uuid") or ""),
+                    )
+                )
+            if len(objects) < limit:
+                break
+            offset += limit
+        return sorted(records, key=lambda record: (record.message_time, record.message_uuid))
 
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"

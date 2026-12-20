@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 
@@ -11,6 +12,14 @@ class MpcCallResult:
 @dataclass(frozen=True)
 class SmsResult:
     message_uuid: str
+
+
+@dataclass(frozen=True)
+class InboundSmsRecord:
+    from_number: str
+    text: str
+    message_time: datetime
+    message_uuid: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,6 +58,8 @@ class TelephonyProvider(Protocol):
 
     async def send_sms(self, to_e164: str, from_number: str, body: str) -> SmsResult: ...
 
+    async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]: ...
+
     async def initiate_caller_id_verification(
         self, phone_e164: str
     ) -> CallerIdVerificationResult: ...
@@ -68,6 +79,7 @@ class MockTelephonyProvider:
     def __init__(self) -> None:
         self.calls: list[dict[str, str | bool]] = []
         self.messages: list[dict[str, str]] = []
+        self.inbound_messages: list[InboundSmsRecord] = []
         self._counter = 0
 
     def _next(self, prefix: str) -> str:
@@ -104,6 +116,12 @@ class MockTelephonyProvider:
         message_uuid = self._next("message")
         self.messages.append({"to": to_e164, "from": from_number, "body": body})
         return SmsResult(message_uuid=message_uuid)
+
+    async def list_inbound_messages(self, since: datetime) -> list[InboundSmsRecord]:
+        return sorted(
+            (record for record in self.inbound_messages if record.message_time > since),
+            key=lambda record: (record.message_time, record.message_uuid),
+        )
 
     async def initiate_caller_id_verification(self, phone_e164: str) -> CallerIdVerificationResult:
         return CallerIdVerificationResult(verification_id=self._next("verification"))

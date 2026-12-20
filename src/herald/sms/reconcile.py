@@ -1,0 +1,92 @@
+"""Pull-based reconciliation of inbound Plivo SMS opt-out keywords."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from herald.config import HeraldSettings
+from herald.db.models import ChurchSettings, DncChannel, DncSource
+from herald.dnc.service import DncService
+from herald.providers.telephony import TelephonyProvider
+from herald.sms.inbound import classify_inbound_sms
+
+
+@dataclass(frozen=True)
+class SmsReconciliationResult:
+    fetched_count: int
+    applied_count: int
+    watermark: datetime | None
+
+
+def get_church_settings(session: Session) -> ChurchSettings | None:
+    return session.execute(select(ChurchSettings).limit(1)).scalars().first()
+
+
+def plivo_sms_configured(session: Session) -> bool:
+    church = get_church_settings(session)
+    return bool(
+        church is not None
+        and church.plivo_auth_id_enc
+        and church.plivo_auth_token_enc
+        and church.sms_from_number
+    )
+
+
+async def reconcile_inbound_sms(
+    session: Session,
+    settings: HeraldSettings,
+    telephony: TelephonyProvider,
+    *,
+    now: datetime | None = None,
+) -> SmsReconciliationResult:
+    """Mirror inbound STOP/UNSTOP messages into DNC and advance the watermark.
+
+    Database changes are flushed but not committed here, so callers can make the
+    DNC updates and watermark advancement part of one atomic transaction.
+    """
+    current = now or datetime.now(UTC)
+    church = get_church_settings(session)
+    since = None if church is None else church.last_sms_reconciled_at
+    if since is None:
+        since = current - timedelta(days=settings.sms_reconcile_lookback_days)
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=UTC)
+
+    records = await telephony.list_inbound_messages(since)
+    records = sorted(records, key=lambda record: (record.message_time, record.message_uuid))
+    dnc = DncService(settings.secret_key)
+    applied = 0
+    latest = since
+    for record in records:
+        message_time = record.message_time
+        if message_time.tzinfo is None:
+            message_time = message_time.replace(tzinfo=UTC)
+        classification = classify_inbound_sms(record.text)
+        if classification == "opt_out":
+            dnc.add_opt_out(
+                session,
+                record.from_number,
+                DncChannel.SMS,
+                DncSource.SMS_STOP,
+                reason="reconciled inbound STOP keyword",
+            )
+            applied += 1
+        elif classification == "opt_in":
+            applied += dnc.remove_opt_out(session, record.from_number, DncChannel.SMS)
+        if message_time > latest:
+            latest = message_time
+
+    # Advance even when no rows were returned so a quiet installation does not
+    # rescan the full lookback window on every startup. A one-microsecond floor
+    # keeps strict ``message_time__gt`` providers from re-fetching boundary rows.
+    watermark = max(current, latest)
+    if church is not None:
+        church.last_sms_reconciled_at = watermark
+    session.flush()
+    return SmsReconciliationResult(
+        fetched_count=len(records), applied_count=applied, watermark=watermark
+    )

@@ -1,0 +1,11 @@
+# Optional reference systemd unit. Install only on self-hosted hosts that
+# intentionally use idle-shutdown; do not install for Georg-hosted always-on Herald.
+[Unit]
+Description=Herald idle shutdown watchdog check
+
+[Service]
+Type=oneshot
+Environment=HERALD_COMPOSE_DIR=/opt/georg-herald/deploy
+# Deliberately choose the host's sleep/poweroff mechanism before enabling.
+# Environment=HERALD_IDLE_SHUTDOWN_COMMAND=systemctl poweroff
+ExecStart=/usr/local/sbin/herald-idle-watchdog

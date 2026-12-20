@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -221,3 +222,35 @@ async def test_http_error_raises() -> None:
     provider = make_provider(handler)
     with pytest.raises(httpx.HTTPStatusError):
         await provider.send_sms(SYNTHETIC_PHONE, SYNTHETIC_CALLER_ID, "hi")
+
+
+async def test_list_inbound_messages_paginates_and_sorts() -> None:
+    requests: list[str] = []
+
+    def message(idx: int, minutes: int) -> dict[str, str]:
+        return {
+            "message_uuid": f"m-{idx}",
+            "from_number": SYNTHETIC_PHONE,
+            "text": "STOP" if idx % 2 else "UNSTOP",
+            "message_time": (
+                datetime(2026, 12, 1, 12, tzinfo=UTC) + timedelta(minutes=minutes)
+            ).isoformat(),
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        offset = int(request.url.params.get("offset", "0"))
+        if offset == 0:
+            objects = [message(index, 200 - index) for index in range(200)]
+        else:
+            objects = [message(200, 1)]
+        return httpx.Response(200, json={"objects": objects})
+
+    provider = make_provider(handler)
+    records = await provider.list_inbound_messages(datetime(2026, 12, 1, tzinfo=UTC))
+    assert len(records) == 201
+    assert len(requests) == 2
+    assert "message_direction=inbound" in requests[0]
+    assert "offset=200" in requests[1]
+    assert records[0].message_uuid == "m-199"
+    assert records[-1].message_uuid == "m-0"

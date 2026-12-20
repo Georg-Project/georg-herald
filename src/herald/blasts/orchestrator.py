@@ -28,6 +28,7 @@ from herald.ingestion.normalize import normalize_phone
 from herald.providers.chms import RecipientCandidate
 from herald.providers.telephony import SmsResult, TelephonyProvider
 from herald.security.crypto import SecretBox
+from herald.sms.reconcile import plivo_sms_configured, reconcile_inbound_sms
 from herald.sms.segments import (
     count_segments,
     detect_encoding,
@@ -278,6 +279,22 @@ class BlastOrchestrator:
             raise BlastStateError(
                 "SMS blasts require explicit opt-in attestation before sending"
             )
+
+        if blast.channel == BlastChannel.SMS and plivo_sms_configured(session):
+            # Fail closed: a missed STOP while the self-hosted machine slept must
+            # block dispatch rather than risk a non-compliant send.
+            try:
+                await reconcile_inbound_sms(session, self._settings, telephony)
+                session.commit()
+            except Exception as exc:
+                session.rollback()
+                raise BlastStateError(
+                    "SMS opt-out reconciliation failed; blast not started"
+                ) from exc
+            refreshed = session.get(Blast, blast_id)
+            if refreshed is None:
+                raise BlastStateError("blast not found")
+            blast = refreshed
 
         blast.status = BlastStatus.CONFIRMED
         session.flush()
