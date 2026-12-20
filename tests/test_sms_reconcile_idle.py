@@ -89,6 +89,26 @@ async def test_reconcile_dnd_blocks_and_watermark(tmp_path: Path) -> None:
     engine.dispose()
 
 
+async def test_old_dnd_block_does_not_undo_later_removal(tmp_path: Path) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    add_church(factory, settings.secret_key)
+    telephony = MockTelephonyProvider()
+    blocked_at = datetime.now(UTC) - timedelta(days=2)
+    telephony.dnd_blocked_messages = [record(blocked_at, "old-block")]
+    dnc = DncService(settings.secret_key)
+    with factory() as session:
+        from herald.db.models import DncSource
+
+        dnc.add_opt_out(session, PHONE, DncChannel.SMS, DncSource.SMS_STOP)
+        dnc.remove_opt_out(session, PHONE, DncChannel.SMS)
+        session.commit()
+        result = await reconcile_dnd_blocked_sms(session, settings, telephony)
+        session.commit()
+        assert result.applied_count == 0
+        assert not dnc.is_opted_out(session, PHONE, BlastChannel.SMS)
+    engine.dispose()
+
+
 class FailingReconcileProvider(MockTelephonyProvider):
     async def list_dnd_blocked_messages(self, since: datetime) -> list[DndBlockedSmsRecord]:
         raise RuntimeError("plivo unavailable")

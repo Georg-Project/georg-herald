@@ -66,6 +66,12 @@ async def reconcile_dnd_blocked_sms(
         message_time = record.message_time
         if message_time.tzinfo is None:
             message_time = message_time.replace(tzinfo=UTC)
+        # A historical block must not undo a later UNSTOP/admin removal that was
+        # already mirrored locally while Herald was awake.
+        if dnc.removal_recorded_after(
+            session, record.to_number, DncChannel.SMS, message_time
+        ):
+            continue
         dnc.add_opt_out(
             session,
             record.to_number,
