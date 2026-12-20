@@ -32,22 +32,29 @@ def _sign(payload: bytes, secret_key: str, purpose: bytes) -> str:
     return hmac.new(secret_key.encode("utf-8"), purpose + payload, hashlib.sha256).hexdigest()
 
 
-def encode_session(user_id: str, secret_key: str, now: int | None = None) -> str:
+def encode_session(
+    user_id: str,
+    secret_key: str,
+    now: int | None = None,
+    auth_method: str | None = None,
+) -> str:
     """Encode a signed, timestamped session token for a user id."""
     issued = int(time.time()) if now is None else now
-    body = json.dumps({"sub": user_id, "iat": issued}, separators=(",", ":")).encode()
+    claims: dict[str, object] = {"sub": user_id, "iat": issued}
+    if auth_method is not None:
+        claims["amr"] = auth_method
+    body = json.dumps(claims, separators=(",", ":")).encode()
     payload = base64.urlsafe_b64encode(body).decode().rstrip("=")
     signature = _sign(payload.encode(), secret_key, b"herald-session-v1")
     return f"{payload}.{signature}"
 
 
-def decode_session(
+def _decode_session_payload(
     token: str,
     secret_key: str,
     max_age_seconds: int = SESSION_MAX_AGE_SECONDS,
     now: int | None = None,
-) -> str | None:
-    """Decode a session token, returning the user id or None if invalid/expired."""
+) -> dict[str, object] | None:
     try:
         payload, signature = token.split(".", 1)
     except ValueError:
@@ -59,13 +66,33 @@ def decode_session(
         padded = payload + "=" * (-len(payload) % 4)
         body = json.loads(base64.urlsafe_b64decode(padded))
         issued = int(body["iat"])
-        sub = str(body["sub"])
+        str(body["sub"])
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
     current = int(time.time()) if now is None else now
     if current - issued > max_age_seconds or issued > current + 60:
         return None
-    return sub
+    if not isinstance(body, dict):
+        return None
+    return body
+
+
+def decode_session(
+    token: str,
+    secret_key: str,
+    max_age_seconds: int = SESSION_MAX_AGE_SECONDS,
+    now: int | None = None,
+) -> str | None:
+    """Decode a session token, returning the user id or None if invalid/expired."""
+    body = _decode_session_payload(token, secret_key, max_age_seconds, now)
+    return str(body["sub"]) if body is not None else None
+
+
+def decode_session_auth_method(token: str, secret_key: str) -> str | None:
+    """Return the authentication method recorded when the session was issued."""
+    body = _decode_session_payload(token, secret_key)
+    method = body.get("amr") if body is not None else None
+    return str(method) if isinstance(method, str) else None
 
 
 def generate_csrf_token() -> str:

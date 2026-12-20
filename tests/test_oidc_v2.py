@@ -15,7 +15,7 @@ from sqlalchemy import select
 from herald.auth.oidc_config import OIDCRuntimeConfig, resolve_oidc_config
 from herald.auth.passwords import hash_password
 from herald.auth.platform_oidc import JWKSCache, OIDCError, validate_oidc_id_token
-from herald.auth.sessions import SESSION_COOKIE_NAME
+from herald.auth.sessions import SESSION_COOKIE_NAME, encode_session
 from herald.config import HeraldSettings
 from herald.db.models import ChurchSettings, User, UserRole
 from herald.security.crypto import SecretBox
@@ -882,3 +882,15 @@ def test_break_glass_admin_can_repair_georg_oidc_when_read_only(tmp_path: Path) 
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
         assert church.oidc_platform_org_id == "org-stpaul"
+        admin = session.execute(
+            select(User).where(User.email == "admin@example.org")
+        ).scalar_one()
+        admin_id = admin.id
+
+    oidc_cookie = encode_session(admin_id, SECRET, auth_method="oidc")
+    client.cookies.set(SESSION_COOKIE_NAME, oidc_cookie)
+    response = client.post(
+        "/settings",
+        data={**form, "csrf_token": csrf_token_for(oidc_cookie, SECRET)},
+    )
+    assert response.status_code == 403

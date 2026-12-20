@@ -40,6 +40,7 @@ from herald.auth.sessions import (
     SESSION_COOKIE_NAME,
     SESSION_MAX_AGE_SECONDS,
     decode_session,
+    decode_session_auth_method,
     encode_session,
 )
 from herald.blasts.orchestrator import (
@@ -273,7 +274,9 @@ def create_ui_router(
                     },
                     status_code=401,
                 )
-            session_token = encode_session(user.id, settings.secret_key)
+            session_token = encode_session(
+                user.id, settings.secret_key, auth_method="password"
+            )
         response = redirect("/")
         response.set_cookie(
             SESSION_COOKIE_NAME,
@@ -452,7 +455,7 @@ def create_ui_router(
                 # Custom OIDC deliberately preserves an existing local role.
             session.commit()
             session.refresh(user)
-            session_token = encode_session(user.id, settings.secret_key)
+            session_token = encode_session(user.id, settings.secret_key, auth_method="oidc")
         response = redirect("/")
         response.set_cookie(
             SESSION_COOKIE_NAME,
@@ -560,9 +563,11 @@ def create_ui_router(
             # a bad Georg org or Platform outage makes entitlements read-only.
             # The inputs are validated below so this exception cannot mutate
             # non-OIDC church, Plivo, caller-ID, or SMS settings.
+            session_cookie = request.cookies.get(SESSION_COOKIE_NAME) or ""
             if (
                 action == "save"
                 and user.password_hash is not None
+                and decode_session_auth_method(session_cookie, settings.secret_key) == "password"
                 and oidc_runtime().provider == "georg"
             ):
                 oidc_recovery_mode = True
