@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from herald.config import HeraldSettings
@@ -118,8 +118,19 @@ async def reconcile_dnd_blocked_sms(
     # rescan the full lookback window on every startup.
     watermark = max(current, latest)
     if church is not None:
-        church.last_sms_reconciled_at = watermark
-        church.last_sms_reconcile_sender_hash = sender_hash
+        # Write timestamp and sender hash as one SQL update even when the hash is
+        # unchanged in this ORM session. Attribute assignment alone can omit an
+        # unchanged hash, pairing a newer watermark with another overlapping
+        # scan's sender in the database.
+        session.execute(
+            update(ChurchSettings)
+            .where(ChurchSettings.id == church.id)
+            .values(
+                last_sms_reconciled_at=watermark,
+                last_sms_reconcile_sender_hash=sender_hash,
+            )
+            .execution_options(synchronize_session=False)
+        )
     session.flush()
     return SmsReconciliationResult(
         fetched_count=len(records), applied_count=applied, watermark=watermark

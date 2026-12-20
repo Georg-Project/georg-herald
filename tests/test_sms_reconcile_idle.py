@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -205,6 +206,67 @@ async def test_preblast_reconciles_the_draft_sender(tmp_path: Path) -> None:
             session, blast.id, preview.confirmation_token, telephony, opt_in_attested=True
         )
         assert telephony.sender_queries == [draft_sender.lstrip("+")]
+    engine.dispose()
+
+
+async def test_overlapping_sender_scans_keep_checkpoint_pairing(tmp_path: Path) -> None:
+    settings, engine, factory = make_env(tmp_path)
+    add_church(factory, settings.secret_key)
+    first_sender = CALLER
+    second_sender = CALLER[:-4] + "0199"
+
+    class BlockingProvider(MockTelephonyProvider):
+        def __init__(self, started: asyncio.Event, release: asyncio.Event) -> None:
+            super().__init__()
+            self.started = started
+            self.release = release
+
+        async def list_dnd_blocked_messages(
+            self, since: datetime, from_number: str | None = None
+        ) -> list[DndBlockedSmsRecord]:
+            self.started.set()
+            await self.release.wait()
+            return []
+
+    with factory() as session:
+        await reconcile_dnd_blocked_sms(session, settings, MockTelephonyProvider())
+        session.commit()
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def overlapping_scan() -> None:
+        with factory() as session:
+            await reconcile_dnd_blocked_sms(
+                session,
+                settings,
+                BlockingProvider(started, release),
+                sender_override=first_sender,
+            )
+            session.commit()
+
+    async def intervening_scan() -> None:
+        with factory() as session:
+            await reconcile_dnd_blocked_sms(
+                session,
+                settings,
+                MockTelephonyProvider(),
+                sender_override=second_sender,
+            )
+            session.commit()
+
+    overlapping = asyncio.create_task(overlapping_scan())
+    await started.wait()
+    await intervening_scan()
+    release.set()
+    await overlapping
+
+    from herald.security.crypto import hash_phone
+
+    expected_hash = hash_phone(first_sender, settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.last_sms_reconcile_sender_hash == expected_hash
     engine.dispose()
 
 
