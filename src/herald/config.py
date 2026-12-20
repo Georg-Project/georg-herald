@@ -61,7 +61,9 @@ class HeraldSettings(BaseSettings):
         # Issuer and Platform API URL are not required here: the Georg preset
         # defaults them to the canonical locked endpoints (id.georg.church,
         # api.georg.church) in herald.auth.oidc_config.
-        return bool(client_id and self.platform_org_id)
+        client = (client_id or '').strip()
+        org = (self.platform_org_id or '').strip()
+        return bool(client and org)
 
     @property
     def mode(self) -> str:

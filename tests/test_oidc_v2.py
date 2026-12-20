@@ -306,6 +306,17 @@ def test_clearing_canonical_georg_issuer_keeps_client_secret(tmp_path: Path) -> 
     assert config.issuer == "https://id.georg.church"
 
 
+def test_whitespace_legacy_values_do_not_trigger_georg_backcompat(tmp_path: Path) -> None:
+    settings = HeraldSettings(
+        secret_key=SECRET,
+        database_url=f"sqlite:///{tmp_path}/wslegacy.db",
+        platform_oidc_client_id="   ",
+        platform_org_id="org-1",
+    )
+    assert not settings.platform_enabled
+    assert resolve_oidc_config(settings).provider == "disabled"
+
+
 def test_custom_oidc_does_not_require_platform_fields() -> None:
     config = _custom_config()
     assert config.enabled
