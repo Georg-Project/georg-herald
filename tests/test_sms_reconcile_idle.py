@@ -303,3 +303,29 @@ async def test_sms_blast_does_not_override_cancel_during_reconciliation(tmp_path
         session.refresh(blast)
         assert blast.status == BlastStatus.CANCELLED
     engine.dispose()
+
+
+def test_idle_readiness_ignores_unsent_draft_recipients(tmp_path: Path) -> None:
+    _settings, engine, factory = make_env(tmp_path)
+    with factory() as session:
+        draft = Blast(
+            title="draft",
+            channel=BlastChannel.SMS,
+            status=BlastStatus.DRAFT,
+        )
+        session.add(draft)
+        session.flush()
+        session.add(
+            BlastRecipient(
+                blast_id=draft.id,
+                phone_hash="d" * 64,
+                phone_e164_enc=b"x",
+                status=RecipientStatus.QUEUED,
+            )
+        )
+        session.flush()
+        readiness = evaluate_idle_readiness(session, sanity_timeout_minutes=120)
+        assert readiness.idle_safe
+        assert readiness.active_blasts == 0
+        assert readiness.in_flight_recipients == 0
+    engine.dispose()

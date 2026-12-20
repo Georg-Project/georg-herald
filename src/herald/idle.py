@@ -56,7 +56,10 @@ def evaluate_idle_readiness(
             func.max(BlastRecipient.updated_at),
         )
         .join(BlastRecipient, BlastRecipient.blast_id == Blast.id)
-        .where(BlastRecipient.status.in_(IN_FLIGHT_STATUSES))
+        .where(
+            BlastRecipient.status.in_(IN_FLIGHT_STATUSES),
+            Blast.status.notin_((BlastStatus.DRAFT, BlastStatus.CONFIRMED)),
+        )
         .group_by(Blast.id)
     )
     in_flight = 0
