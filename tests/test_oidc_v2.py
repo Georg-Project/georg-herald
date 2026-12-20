@@ -282,10 +282,11 @@ def _install_fake_idp(monkeypatch, private_key, jwk: dict, extra_claims=None) ->
             assert url == f"{ISSUER}/.well-known/openid-configuration"
             return _Response(discovery)
 
-        async def post(self, url, data):
+        async def post(self, url, data, auth=None):
             assert url == f"{ISSUER}/token"
             assert data["client_id"] == CLIENT_ID
-            assert data["client_secret"] == "client-secret"
+            assert "client_secret" not in data
+            assert auth == (CLIENT_ID, "client-secret")
             assert data["code_verifier"]
             token_holder["data"] = dict(data)
             claims = _claims(nonce=token_holder["nonce"])

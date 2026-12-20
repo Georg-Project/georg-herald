@@ -12,7 +12,7 @@ import hmac
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Form, Request, Response, UploadFile
@@ -313,14 +313,14 @@ def create_ui_router(
 
     # -- OIDC (DEC-003 v2: disabled / Georg / custom) -------------------------
 
-    async def oidc_discovery(config: OIDCRuntimeConfig) -> dict[str, str]:
+    async def oidc_discovery(config: OIDCRuntimeConfig) -> dict[str, Any]:
         assert config.issuer is not None
         url = f"{config.issuer.rstrip('/')}/.well-known/openid-configuration"
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(url)
             response.raise_for_status()
             data = response.json()
-            return {k: str(v) for k, v in data.items() if isinstance(v, str)}
+            return dict(data)
 
     @router.get("/auth/oidc/login")
     async def oidc_login(request: Request) -> Response:
@@ -364,18 +364,37 @@ def create_ui_router(
             entry = oidc_state_store.consume(state)
             discovery = await oidc_discovery(config)
             redirect_uri = f"{settings.base_url}/auth/oidc/callback"
+            token_data_form = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": config.client_id or "",
+                "code_verifier": entry.code_verifier,
+            }
+            supported_methods = discovery.get("token_endpoint_auth_methods_supported")
+            if isinstance(supported_methods, list):
+                methods = {str(method) for method in supported_methods}
+            else:
+                # RFC 8414 default when the metadata member is omitted.
+                methods = {"client_secret_basic"}
+            auth = None
+            if config.client_secret:
+                if "client_secret_basic" in methods:
+                    auth = (config.client_id or "", config.client_secret)
+                else:
+                    token_data_form["client_secret"] = config.client_secret
             async with httpx.AsyncClient(timeout=10.0) as client:
-                token_response = await client.post(
-                    discovery["token_endpoint"],
-                    data={
-                        "grant_type": "authorization_code",
-                        "code": code,
-                        "redirect_uri": redirect_uri,
-                        "client_id": config.client_id or "",
-                        "client_secret": config.client_secret or "",
-                        "code_verifier": entry.code_verifier,
-                    },
-                )
+                if auth is None:
+                    token_response = await client.post(
+                        discovery["token_endpoint"],
+                        data=token_data_form,
+                    )
+                else:
+                    token_response = await client.post(
+                        discovery["token_endpoint"],
+                        data=token_data_form,
+                        auth=auth,
+                    )
                 token_response.raise_for_status()
                 token_data = token_response.json()
             jwks_uri = discovery["jwks_uri"]
