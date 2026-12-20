@@ -415,7 +415,8 @@ def create_ui_router(
         except (OIDCError, httpx.HTTPError, KeyError, ValueError):
             return Response(status_code=401, content="OIDC authentication failed")
 
-        email = str(claims.get("email") or "").strip().lower()
+        email_raw = str(claims.get("email") or "").strip()
+        email = email_raw.lower()
         sub = str(claims.get("sub") or "")
         if not email or not sub:
             return Response(status_code=401, content="OIDC claims incomplete")
@@ -429,8 +430,17 @@ def create_ui_router(
                     select(User).where(User.oidc_sub == sub)
                 ).scalar_one_or_none()
             email_user = session.execute(
-                select(User).where(func.lower(User.email) == email)
+                select(User).where(User.email == email_raw)
             ).scalar_one_or_none()
+            if email_user is None:
+                email_matches = (
+                    session.execute(select(User).where(func.lower(User.email) == email))
+                    .scalars()
+                    .all()
+                )
+                if len(email_matches) > 1:
+                    return Response(status_code=401, content="OIDC account conflict")
+                email_user = email_matches[0] if email_matches else None
             if user is not None and email_user is not None and user.id != email_user.id:
                 return Response(status_code=401, content="OIDC account conflict")
             if user is None:

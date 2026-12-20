@@ -386,6 +386,51 @@ def test_authorization_url_preserves_existing_endpoint_query() -> None:
     assert url.count("?") == 1
 
 
+def test_custom_oidc_prefers_exact_email_with_case_variant_accounts(
+    custom_env, monkeypatch, rsa_keypair
+) -> None:
+    private_key, jwk = rsa_keypair
+    _install_fake_idp(monkeypatch, private_key, jwk, {"email": "Case@example.org"})
+    _settings, _app, client, factory = custom_env
+    with factory() as session:
+        session.add_all(
+            [
+                User(email="Case@example.org", role=UserRole.ADMIN, is_active=True),
+                User(email="case@EXAMPLE.org", role=UserRole.VIEWER, is_active=True),
+            ]
+        )
+        session.commit()
+
+    start = client.get("/auth/oidc/login")
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    response = client.get(f"/auth/oidc/callback?code=auth-code&state={state}")
+    assert response.status_code == 303
+    with factory() as session:
+        user = session.execute(select(User).where(User.email == "Case@example.org")).scalar_one()
+        assert user.role is UserRole.ADMIN
+
+
+def test_custom_oidc_matches_exact_internationalized_email(
+    custom_env, monkeypatch, rsa_keypair
+) -> None:
+    private_key, jwk = rsa_keypair
+    email = "JOSÉ@example.org"
+    _install_fake_idp(monkeypatch, private_key, jwk, {"email": email})
+    _settings, _app, client, factory = custom_env
+    with factory() as session:
+        session.add(User(email=email, role=UserRole.SENDER, is_active=True))
+        session.commit()
+
+    start = client.get("/auth/oidc/login")
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    response = client.get(f"/auth/oidc/callback?code=auth-code&state={state}")
+    assert response.status_code == 303
+    with factory() as session:
+        users = session.execute(select(User).where(User.email == email)).scalars().all()
+        assert len(users) == 1
+        assert users[0].role is UserRole.SENDER
+
+
 def test_custom_oidc_does_not_match_subject_across_issuers(
     custom_env, monkeypatch, rsa_keypair
 ) -> None:
