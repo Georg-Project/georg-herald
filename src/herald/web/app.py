@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from herald import __version__
 from herald.audio.service import AudioService, CommandRunner
 from herald.auth.entitlements import EntitlementClient
+from herald.auth.oidc_config import OIDCRuntimeConfig, resolve_oidc_config
 from herald.auth.platform_oidc import StateStore
 from herald.blasts.orchestrator import BlastOrchestrator
 from herald.config import HeraldSettings
@@ -169,8 +170,13 @@ def create_app(
     orchestrator = BlastOrchestrator(app_settings)
     audio_service = AudioService(app_settings, runner=audio_runner)
     dnc_service = DncService(app_settings.secret_key)
-    entitlements = entitlement_client or EntitlementClient(app_settings)
-    oidc_state_store = StateStore() if app_settings.platform_enabled else None
+    def runtime_oidc_config() -> OIDCRuntimeConfig:
+        return resolve_oidc_config(app_settings, session_factory)
+
+    entitlements = entitlement_client or EntitlementClient(
+        app_settings, runtime_config_resolver=runtime_oidc_config
+    )
+    oidc_state_store = StateStore()
 
     lazy_plivo = LazyPlivoProvider(session_factory, app_settings)
 
@@ -233,7 +239,7 @@ def create_app(
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
-        return {"status": "ok", "version": __version__, "mode": app_settings.mode}
+        return {"status": "ok", "version": __version__, "mode": runtime_oidc_config().mode}
 
     webhooks_router = create_webhooks_router(
         session_factory=session_factory,

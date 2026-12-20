@@ -24,14 +24,17 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from herald.audio.service import AudioService, AudioValidationError, build_signed_media_url
 from herald.auth.entitlements import Entitlement, EntitlementClient
+from herald.auth.oidc_config import OIDCRuntimeConfig, env_oidc_config, resolve_oidc_config
 from herald.auth.passwords import verify_password
 from herald.auth.platform_oidc import (
+    JWKSCache,
     OIDCError,
     StateStore,
     build_authorization_url,
     build_logout_url,
     map_platform_role,
-    validate_id_token,
+    platform_role_from_claims,
+    validate_oidc_id_token,
 )
 from herald.auth.sessions import (
     SESSION_COOKIE_NAME,
@@ -97,6 +100,7 @@ def create_ui_router(
     router = APIRouter()
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     box = SecretBox(settings.secret_key)
+    jwks_caches: dict[str, JWKSCache] = {}
 
     # -- helpers ----------------------------------------------------------
 
@@ -185,6 +189,18 @@ def create_ui_router(
         except Exception:
             return None
 
+    def oidc_runtime() -> OIDCRuntimeConfig:
+        return resolve_oidc_config(settings, session_factory)
+
+    def oidc_template_state(config: OIDCRuntimeConfig) -> dict[str, object]:
+        return {
+            "oidc_enabled": config.enabled,
+            "oidc_provider": config.provider,
+            "oidc_button_label": (
+                "Sign in with Georg" if config.provider == "georg" else "Sign in with SSO"
+            ),
+        }
+
     # -- auth --------------------------------------------------------------
 
     @router.get("/login", response_class=HTMLResponse)
@@ -196,7 +212,7 @@ def create_ui_router(
                 "request": request,
                 "user": None,
                 "csrf_token": login_csrf_token(request),
-                "platform_enabled": settings.platform_enabled,
+                **oidc_template_state(oidc_runtime()),
                 "error": None,
                 "suspended_banner": False,
                 "flash": None,
@@ -213,7 +229,7 @@ def create_ui_router(
                     "request": request,
                     "user": None,
                     "csrf_token": token,
-                    "platform_enabled": settings.platform_enabled,
+                    **oidc_template_state(oidc_runtime()),
                     "error": None,
                     "suspended_banner": False,
                     "flash": None,
@@ -250,7 +266,7 @@ def create_ui_router(
                         "request": request,
                         "user": None,
                         "csrf_token": login_csrf_token(request),
-                        "platform_enabled": settings.platform_enabled,
+                        **oidc_template_state(oidc_runtime()),
                         "error": "Invalid email or password.",
                         "suspended_banner": False,
                         "flash": None,
@@ -279,9 +295,10 @@ def create_ui_router(
         target = "/login"
         # Platform mode: cascade to OIDC RP-Initiated Logout when the session
         # came from the Platform (local-only users skip the round trip).
-        if settings.platform_enabled and user is not None and user.oidc_sub:
+        config = oidc_runtime()
+        if config.provider == "georg" and config.enabled and user is not None and user.oidc_sub:
             try:
-                discovery = await oidc_discovery()
+                discovery = await oidc_discovery(config)
                 end_session = discovery.get("end_session_endpoint")
                 if end_session:
                     target = build_logout_url(
@@ -294,13 +311,11 @@ def create_ui_router(
         response.delete_cookie(SESSION_COOKIE_NAME)
         return response
 
-    # -- OIDC (platform mode only) ------------------------------------------
+    # -- OIDC (DEC-003 v2: disabled / Georg / custom) -------------------------
 
-    def oidc_enabled() -> bool:
-        return settings.platform_enabled and oidc_state_store is not None
-
-    async def oidc_discovery() -> dict[str, str]:
-        url = f"{settings.platform_oidc_issuer}/.well-known/openid-configuration"
+    async def oidc_discovery(config: OIDCRuntimeConfig) -> dict[str, str]:
+        assert config.issuer is not None
+        url = f"{config.issuer.rstrip('/')}/.well-known/openid-configuration"
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(url)
             response.raise_for_status()
@@ -309,36 +324,45 @@ def create_ui_router(
 
     @router.get("/auth/oidc/login")
     async def oidc_login(request: Request) -> Response:
-        if not oidc_enabled():
+        config = oidc_runtime()
+        if not config.enabled or oidc_state_store is None:
             return Response(status_code=404)
         try:
-            discovery = await oidc_discovery()
+            discovery = await oidc_discovery(config)
         except httpx.HTTPError:
             return Response(status_code=502, content="OIDC discovery failed")
-        entry = oidc_state_store.issue()  # type: ignore[union-attr]
+        entry = oidc_state_store.issue()
         redirect_uri = f"{settings.base_url}/auth/oidc/callback"
         url = build_authorization_url(
-            settings, entry, discovery["authorization_endpoint"], redirect_uri
+            settings,
+            entry,
+            discovery["authorization_endpoint"],
+            redirect_uri,
+            client_id=config.client_id,
         )
         response = redirect(url)
         # Bind the flow to the initiating browser so a callback replayed in a
         # different browser (login CSRF) is rejected.
         response.set_cookie(
-            "herald_oidc_state", entry.state, httponly=True, samesite="lax", max_age=600
+            "herald_oidc_state",
+            entry.state,
+            httponly=True,
+            samesite="lax",
+            max_age=600,
+            secure=settings.base_url.startswith("https://"),
         )
         return response
 
     @router.get("/auth/oidc/callback")
-    async def oidc_callback(
-        request: Request, code: str = "", state: str = ""
-    ) -> Response:
-        if not oidc_enabled():
+    async def oidc_callback(request: Request, code: str = "", state: str = "") -> Response:
+        config = oidc_runtime()
+        if not config.enabled or oidc_state_store is None:
             return Response(status_code=404)
         if request.cookies.get("herald_oidc_state") != state or not state:
             return Response(status_code=401, content="OIDC state mismatch")
         try:
-            entry = oidc_state_store.consume(state)  # type: ignore[union-attr]
-            discovery = await oidc_discovery()
+            entry = oidc_state_store.consume(state)
+            discovery = await oidc_discovery(config)
             redirect_uri = f"{settings.base_url}/auth/oidc/callback"
             async with httpx.AsyncClient(timeout=10.0) as client:
                 token_response = await client.post(
@@ -347,20 +371,26 @@ def create_ui_router(
                         "grant_type": "authorization_code",
                         "code": code,
                         "redirect_uri": redirect_uri,
-                        "client_id": settings.platform_oidc_client_id or "",
-                        "client_secret": settings.platform_oidc_client_secret or "",
+                        "client_id": config.client_id or "",
+                        "client_secret": config.client_secret or "",
                         "code_verifier": entry.code_verifier,
                     },
                 )
                 token_response.raise_for_status()
                 token_data = token_response.json()
-            from herald.auth.platform_oidc import JWKSCache
-
-            jwks = JWKSCache(jwks_uri=discovery["jwks_uri"])
-            claims = validate_id_token(
-                str(token_data["id_token"]), settings, jwks, expected_nonce=entry.nonce
+            jwks_uri = discovery["jwks_uri"]
+            jwks = jwks_caches.get(jwks_uri)
+            if jwks is None:
+                jwks = JWKSCache(jwks_uri=jwks_uri)
+                jwks_caches[jwks_uri] = jwks
+            claims = validate_oidc_id_token(
+                str(token_data["id_token"]), config, jwks, expected_nonce=entry.nonce
             )
-            role = map_platform_role(claims.get("platform_role") or claims.get("role"))
+            role = (
+                map_platform_role(platform_role_from_claims(claims))
+                if config.provider == "georg"
+                else None
+            )
         except (OIDCError, httpx.HTTPError, KeyError, ValueError):
             return Response(status_code=401, content="OIDC authentication failed")
 
@@ -369,15 +399,30 @@ def create_ui_router(
         if not email or not sub:
             return Response(status_code=401, content="OIDC claims incomplete")
         with session_factory() as session:
-            user = session.execute(
-                select(User).where((User.oidc_sub == sub) | (User.email == email))
+            user = session.execute(select(User).where(User.oidc_sub == sub)).scalar_one_or_none()
+            email_user = session.execute(
+                select(User).where(User.email == email)
             ).scalar_one_or_none()
+            if user is not None and email_user is not None and user.id != email_user.id:
+                return Response(status_code=401, content="OIDC account conflict")
             if user is None:
-                user = User(email=email, oidc_sub=sub, role=role, is_active=True)
+                user = email_user
+            if user is None:
+                # Fail closed for custom OIDC: new users are viewers unless an
+                # administrator later promotes them. Georg roles remain pinned to
+                # the platform claim mapping above.
+                user = User(
+                    email=email,
+                    oidc_sub=sub,
+                    role=role if role is not None else UserRole.VIEWER,
+                    is_active=True,
+                )
                 session.add(user)
             else:
                 user.oidc_sub = sub
-                user.role = role
+                if config.provider == "georg" and role is not None:
+                    user.role = role
+                # Custom OIDC deliberately preserves an existing local role.
             session.commit()
             session.refresh(user)
             session_token = encode_session(user.id, settings.secret_key)
@@ -432,6 +477,9 @@ def create_ui_router(
                 "attestation": church.caller_id_attestation.value if church else "unknown",
                 "ten_dlc_status": (church.sms_10dlc_status.value if church else "unconfigured"),
                 "ten_dlc_detail": None,
+                "oidc_config": oidc_runtime(),
+                "oidc_env_managed": env_oidc_config(settings) is not None,
+                "oidc_callback_url": f"{settings.base_url}/auth/oidc/callback",
                 "verification_id": request.cookies.get("herald_cid_verification"),  # vid|number
                 "error": None,
                 "flash": flash,
@@ -460,6 +508,13 @@ def create_ui_router(
         verify_number: Annotated[str, Form()] = "",
         verify_otp: Annotated[str, Form()] = "",
         verification_id: Annotated[str, Form()] = "",
+        oidc_provider: Annotated[str, Form()] = "disabled",
+        oidc_issuer: Annotated[str, Form()] = "",
+        oidc_client_id: Annotated[str, Form()] = "",
+        oidc_client_secret: Annotated[str, Form()] = "",
+        oidc_allowed_domain: Annotated[str, Form()] = "",
+        oidc_platform_org_id: Annotated[str, Form()] = "",
+        oidc_platform_api_url: Annotated[str, Form()] = "",
     ) -> Response:
         try:
             require_role(request, UserRole.ADMIN)
@@ -570,6 +625,20 @@ def create_ui_router(
                 church.sms_from_number = box.encrypt(sms_from)
                 if church.sms_10dlc_status == Sms10DlcStatus.UNCONFIGURED:
                     church.sms_10dlc_status = Sms10DlcStatus.PENDING
+
+            provider = oidc_provider.strip().lower()
+            if provider not in ("disabled", "georg", "custom"):
+                provider = "disabled"
+            church.oidc_provider = provider
+            church.oidc_issuer = oidc_issuer.strip() or None
+            church.oidc_client_id = oidc_client_id.strip() or None
+            church.oidc_allowed_domain = oidc_allowed_domain.strip().lower().lstrip("@") or None
+            church.oidc_platform_org_id = oidc_platform_org_id.strip() or None
+            church.oidc_platform_api_url = oidc_platform_api_url.strip() or None
+            if oidc_client_secret.strip():
+                church.oidc_client_secret_enc = box.encrypt(oidc_client_secret.strip())
+            elif provider == "disabled":
+                church.oidc_client_secret_enc = None
             session.commit()
         return redirect("/settings")
 

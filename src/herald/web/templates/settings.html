@@ -17,6 +17,40 @@
   </div>
 </div>
 <div class="card">
+  <h2>Single Sign-On (OIDC)</h2>
+  {% if oidc_env_managed %}
+  <p><span class="badge warn">Managed by environment</span></p>
+  <p class="muted">OIDC environment variables currently take precedence over these saved settings.</p>
+  {% endif %}
+  <p class="muted">Local break-glass admin sign-in remains available in every mode.</p>
+  <label>Identity provider</label>
+  <select name="oidc_provider">
+    {% set selected_provider = church.oidc_provider if church else 'disabled' %}
+    <option value="disabled" {% if selected_provider == 'disabled' %}selected{% endif %}>Disabled — local accounts only</option>
+    <option value="georg" {% if selected_provider == 'georg' %}selected{% endif %}>Georg preset — Georg Platform OIDC</option>
+    <option value="custom" {% if selected_provider == 'custom' %}selected{% endif %}>Custom OIDC URL</option>
+  </select>
+  <div class="row">
+    <div><label>Issuer URL</label>
+    <input type="url" name="oidc_issuer" value="{{ (church.oidc_issuer or '') if church else '' }}" placeholder="https://accounts.example.com"></div>
+    <div><label>Client ID</label>
+    <input type="text" name="oidc_client_id" value="{{ (church.oidc_client_id or '') if church else '' }}" autocomplete="off"></div>
+  </div>
+  <label>Client secret {% if church and church.oidc_client_secret_enc %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="password" name="oidc_client_secret" placeholder="{{ '(unchanged)' if church and church.oidc_client_secret_enc else '' }}" autocomplete="new-password">
+  <p class="muted">The client secret is encrypted at rest and never displayed after saving.</p>
+  <div class="row">
+    <div><label>Allowed email domain (custom OIDC, optional)</label>
+    <input type="text" name="oidc_allowed_domain" value="{{ (church.oidc_allowed_domain or '') if church else '' }}" placeholder="example.org"></div>
+    <div><label>Georg organization ID</label>
+    <input type="text" name="oidc_platform_org_id" value="{{ (church.oidc_platform_org_id or '') if church else '' }}" autocomplete="off"></div>
+  </div>
+  <label>Georg Platform API URL</label>
+  <input type="url" name="oidc_platform_api_url" value="{{ (church.oidc_platform_api_url or '') if church else '' }}" placeholder="https://api.georg.example">
+  <label>Callback URL (read-only)</label>
+  <input type="text" value="{{ oidc_callback_url }}" readonly onclick="this.select()">
+</div>
+<div class="card">
   <h2>BYO Plivo credentials</h2>
   <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
   <label>Auth ID {% if plivo_configured %}<span class="badge ok">Configured</span>{% endif %}</label>

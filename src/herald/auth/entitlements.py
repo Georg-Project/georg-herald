@@ -5,12 +5,14 @@ read-only plus DNC/history export. Standalone mode bypasses all network calls.
 """
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 import httpx
 
+from herald.auth.oidc_config import OIDCRuntimeConfig
 from herald.config import HeraldSettings
 
 CACHE_TTL_SECONDS = 600  # 10 minutes
@@ -92,15 +94,18 @@ class EntitlementClient:
         settings: HeraldSettings,
         cache_ttl_seconds: int = CACHE_TTL_SECONDS,
         outage_grace_seconds: int = OUTAGE_GRACE_SECONDS,
+        runtime_config_resolver: Callable[[], OIDCRuntimeConfig] | None = None,
     ) -> None:
         self._settings = settings
+        self._runtime_config_resolver = runtime_config_resolver
         self._cache_ttl = cache_ttl_seconds
         self._grace = outage_grace_seconds
         self._cache: _CacheEntry | None = None
 
     def current(self, now: float | None = None) -> Entitlement:
         """Return the current entitlement; zero network calls in standalone mode."""
-        if not self._settings.platform_enabled:
+        config = self._config()
+        if not config.platform_enabled:
             return Entitlement.from_status(EntitlementStatus.STANDALONE)
         current = time.time() if now is None else now
         if self._cache is not None and current - self._cache.fetched_at < self._cache_ttl:
@@ -110,11 +115,21 @@ class EntitlementClient:
         except (httpx.HTTPError, ValueError, KeyError):
             return self._fallback(current)
 
-    def _fetch(self, now: float) -> Entitlement:
-        url = (
-            f"{self._settings.platform_api_url}/v1/orgs/"
-            f"{self._settings.platform_org_id}/entitlements/herald"
+    def _config(self) -> OIDCRuntimeConfig:
+        if self._runtime_config_resolver is not None:
+            return self._runtime_config_resolver()
+        return OIDCRuntimeConfig(
+            provider="georg" if self._settings.platform_enabled else "disabled",
+            issuer=self._settings.platform_oidc_issuer,
+            client_id=self._settings.platform_oidc_client_id,
+            client_secret=self._settings.platform_oidc_client_secret,
+            platform_org_id=self._settings.platform_org_id,
+            platform_api_url=self._settings.platform_api_url,
         )
+
+    def _fetch(self, now: float) -> Entitlement:
+        config = self._config()
+        url = f"{config.platform_api_url}/v1/orgs/{config.platform_org_id}/entitlements/herald"
         headers: dict[str, str] = {}
         if self._cache is not None and self._cache.etag:
             headers["If-None-Match"] = self._cache.etag

@@ -122,6 +122,13 @@ class ChurchSettings(Base):
     plivo_auth_id_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     plivo_auth_token_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     realm_config_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    oidc_provider: Mapped[str] = mapped_column(String(16), default="disabled")
+    oidc_issuer: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    oidc_client_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    oidc_client_secret_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    oidc_allowed_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    oidc_platform_org_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    oidc_platform_api_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     max_recipients_per_blast: Mapped[int] = mapped_column(Integer, default=500)
     max_spend_usd_per_blast: Mapped[float] = mapped_column(Float, default=25.0)
     updated_at: Mapped[datetime] = mapped_column(
