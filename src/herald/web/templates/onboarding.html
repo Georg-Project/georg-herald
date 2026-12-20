@@ -1,0 +1,71 @@
+{% if onboarding %}
+{% if onboarding.dismissed %}
+<div style="margin:.4rem 0 1rem;">
+  <form method="post" action="/onboarding/reopen" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="linklike">Show setup checklist</button>
+  </form>
+</div>
+{% else %}
+<div class="card onboarding" data-testid="onboarding-checklist">
+  <h2>Day-1 setup checklist</h2>
+  <div class="row readiness-row">
+    <div class="readiness-card voice {% if onboarding.voice_ready %}ready{% endif %}">
+      <strong>Voice</strong>
+      {% if onboarding.voice_ready %}
+      <span class="badge ok">Day 1 Ready</span>
+      {% else %}
+      <span class="badge warn">Setup in progress</span>
+      {% endif %}
+      <p class="muted">Ready as soon as Plivo credentials and caller ID are configured — no carrier registration wait.</p>
+    </div>
+    <div class="readiness-card sms {% if onboarding.sms_10dlc_status == 'verified' %}ready{% endif %}">
+      <strong>SMS (A2P 10DLC)</strong>
+      {% if onboarding.sms_10dlc_status == 'verified' %}
+      <span class="badge ok">Verified</span>
+      {% elif onboarding.sms_10dlc_status == 'pending' %}
+      <span class="badge warn">Pending carrier approval</span>
+      {% else %}
+      <span class="badge neutral">Unconfigured</span>
+      {% endif %}
+      <p class="muted">Carrier approval can take days — it never blocks Day-1 voice onboarding.</p>
+      <ol class="muted tdlc-steps">
+        <li>Register a Brand with The Campaign Registry</li>
+        <li>Register a Campaign under that Brand</li>
+        <li>Link your SMS DID to the Campaign</li>
+      </ol>
+    </div>
+  </div>
+  <ol class="onboarding-steps">
+    <li class="{% if onboarding.plivo_configured %}done{% endif %}">
+      <span class="step-check" aria-hidden="true">{% if onboarding.plivo_configured %}&#10003;{% endif %}</span>
+      <span>Enter your BYO Plivo credentials (Auth ID &amp; Auth Token)</span>
+      <a href="/settings#plivo">Open Settings</a>
+    </li>
+    <li class="{% if onboarding.caller_id_configured %}done{% endif %}">
+      <span class="step-check" aria-hidden="true">{% if onboarding.caller_id_configured %}&#10003;{% endif %}</span>
+      <span>Verify your caller ID / DID and paste the inbound SMS webhook into the Plivo console</span>
+      <a href="/settings">Open Settings</a>
+      <span class="webhook-copy">
+        <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Plivo inbound SMS webhook URL" class="webhook-url">
+        <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.dataset.copy);this.textContent='Copied';">Copy webhook URL</button>
+      </span>
+    </li>
+    <li class="{% if onboarding.contacts_imported %}done{% endif %}">
+      <span class="step-check" aria-hidden="true">{% if onboarding.contacts_imported %}&#10003;{% endif %}</span>
+      <span>Import initial contacts (Realm CSV export or pasted text)</span>
+      <a href="/blasts/new">Open Blast Composer</a>
+    </li>
+    <li class="{% if onboarding.test_call_sent %}done{% endif %}">
+      <span class="step-check" aria-hidden="true">{% if onboarding.test_call_sent %}&#10003;{% endif %}</span>
+      <span>Upload or record audio and send a test voice call to your own phone</span>
+      <a href="/audio">Open Audio Library</a>
+    </li>
+  </ol>
+  <form method="post" action="/onboarding/dismiss" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="secondary">Dismiss checklist</button>
+  </form>
+</div>
+{% endif %}
+{% endif %}

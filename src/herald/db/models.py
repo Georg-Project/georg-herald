@@ -135,6 +135,10 @@ class ChurchSettings(Base):
     oidc_allowed_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     oidc_platform_org_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     oidc_platform_api_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    onboarding_dismissed: Mapped[bool] = mapped_column(Boolean, default=False)
+    first_test_call_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     max_recipients_per_blast: Mapped[int] = mapped_column(Integer, default=500)
     max_spend_usd_per_blast: Mapped[float] = mapped_column(Float, default=25.0)
     updated_at: Mapped[datetime] = mapped_column(

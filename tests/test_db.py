@@ -103,3 +103,43 @@ def test_alembic_upgrades_existing_0002_database_to_head(tmp_path: Path) -> None
     assert "last_sms_reconcile_sender_hash" in columns
     assert provider == ("disabled",)
     engine.dispose()
+
+
+def test_alembic_onboarding_columns_present_on_scratch_and_upgrade(tmp_path: Path) -> None:
+    engine = migrated_engine(tmp_path)
+    with engine.connect() as connection:
+        columns = {
+            row[1] for row in connection.execute(text("PRAGMA table_info(church_settings)")).all()
+        }
+    assert "onboarding_dismissed" in columns
+    assert "first_test_call_sent_at" in columns
+    engine.dispose()
+
+    db_path = tmp_path / "pre0006.db"
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(config, "0005_sms_reconcile_sender_hash")
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO church_settings ("
+            "id, church_name, caller_id_attestation, sms_10dlc_status, "
+            "max_recipients_per_blast, max_spend_usd_per_blast, updated_at"
+            ") VALUES ("
+            "'church-1', 'Existing Church', 'unknown', 'unconfigured', 500, 25.0, "
+            "'2026-01-01 00:00:00+00:00'"
+            ")"
+        )
+    command.upgrade(config, "head")
+    settings = HeraldSettings(database_url=f"sqlite:///{db_path}", secret_key="test-secret")
+    engine = create_database_engine(settings)
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT onboarding_dismissed, first_test_call_sent_at "
+                "FROM church_settings LIMIT 1"
+            )
+        ).first()
+    assert row is not None
+    assert row[0] in (0, False)
+    assert row[1] is None
+    engine.dispose()
