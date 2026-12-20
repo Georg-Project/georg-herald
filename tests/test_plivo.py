@@ -253,7 +253,10 @@ async def test_list_inbound_messages_paginates_and_sorts() -> None:
     assert "message_direction=inbound" in requests[0]
     assert "offset=20" in requests[1]
     assert "limit=20" in requests[0]
-    assert "message_time__gt=2026-12-01+" in requests[0] or "message_time__gt=2026-12-01%20" in requests[0]
+    assert (
+        "message_time__gt=2026-12-01+" in requests[0]
+        or "message_time__gt=2026-12-01%20" in requests[0]
+    )
     assert records[0].message_uuid == "m-20"
     assert records[-1].message_uuid == "m-0"
 
