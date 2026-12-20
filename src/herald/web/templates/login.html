@@ -12,9 +12,9 @@
     <input type="password" name="password" required autocomplete="current-password">
     <div class="actions"><button type="submit">Sign in</button></div>
   </form>
-  {% if platform_enabled %}
+  {% if oidc_enabled %}
   <div class="actions" style="margin-top:.5rem;">
-    <a class="btn secondary" href="/auth/oidc/login">Sign in with Georg</a>
+    <a class="btn secondary" href="/auth/oidc/login">{{ oidc_button_label }}</a>
   </div>
   {% endif %}
 </div>

@@ -2,7 +2,7 @@
 
 Herald is a church phone and SMS broadcast application. It helps a church maintain recipient lists, record or upload announcements, respect a shared voice/SMS do-not-contact list, estimate cost before sending, and deliver voice or text broadcasts through Plivo.
 
-Herald is **standalone-first**: it runs as a single FastAPI application with SQLite and no external Georg services. Georg Platform integration is optional and limited to OIDC sign-in plus entitlement checks when explicitly configured.
+Herald is **standalone-first**: it runs as a single FastAPI application with SQLite and no external Georg services. OIDC single sign-on is optional: churches can choose the Georg Platform preset (with entitlement checks) or a custom OIDC issuer while retaining local break-glass authentication.
 
 ## Quickstart
 

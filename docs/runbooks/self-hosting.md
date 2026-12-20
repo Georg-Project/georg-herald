@@ -58,6 +58,48 @@ Before production US SMS sending:
 5. Confirm `STOP`/`UNSTOP` handling is active.
 6. Wait for carrier approval and verify Herald reports 10DLC readiness before enabling sends.
 
+
+## Single Sign-On (OIDC)
+
+Herald supports three identity-provider modes under DEC-003 v2. Local email/password sign-in always remains enabled as the break-glass path. If a bad Georg organization or Platform outage makes entitlements read-only, a local admin with a password can still correct OIDC settings, but cannot use that recovery path to mutate unrelated church, Plivo, caller-ID, or SMS settings.
+
+### Disabled (default)
+
+No OIDC environment variables or Settings UI provider are required. `/healthz` reports `standalone`.
+
+### Georg preset
+
+Use the Georg preset when the church should share the hosted Georg Platform login with Passwords and Media. Configure:
+
+- `HERALD_OIDC_PROVIDER=georg`
+- `HERALD_OIDC_ISSUER` (or legacy `HERALD_PLATFORM_OIDC_ISSUER`)
+- `HERALD_OIDC_CLIENT_ID` (or legacy `HERALD_PLATFORM_OIDC_CLIENT_ID`)
+- `HERALD_OIDC_CLIENT_SECRET` (or legacy `HERALD_PLATFORM_OIDC_CLIENT_SECRET`)
+- `HERALD_PLATFORM_ORG_ID`
+- `HERALD_PLATFORM_API_URL`
+
+Alternatively, an admin can save the same values in **Settings → Single Sign-On (OIDC)**. Georg mode pins the configured organization, maps only recognized Georg roles fail-closed, enforces Herald entitlements, supports RP-Initiated Logout, and makes `/healthz` report `platform`.
+
+### Custom OIDC URL
+
+Use a custom issuer for Google Workspace, Microsoft 365, Pocket ID, or another OIDC provider. Configure:
+
+- `HERALD_OIDC_PROVIDER=custom`
+- `HERALD_OIDC_ISSUER=https://issuer.example`
+- `HERALD_OIDC_CLIENT_ID=...`
+- `HERALD_OIDC_CLIENT_SECRET=...`
+- optionally `HERALD_OIDC_ALLOWED_DOMAIN=example.org`
+
+Alternatively, an admin can save the same values in **Settings → Single Sign-On (OIDC)**. At the provider, register the read-only callback URL shown in Settings: `{base_url}/auth/oidc/callback`. Herald uses issuer discovery, Authorization Code + PKCE (S256), cached JWKS verification, single-use state and nonce, and requires `email_verified=true`. If an allowed domain is configured, the verified email must end with that domain.
+
+Custom OIDC users do not become administrators automatically. If the verified email matches an existing local user, Herald preserves that user's existing role; otherwise Herald provisions a fail-closed `viewer` account that an administrator may explicitly promote. Custom mode does not require `HERALD_PLATFORM_ORG_ID` or `HERALD_PLATFORM_API_URL`, and `/healthz` remains `standalone`.
+
+### Precedence and secret handling
+
+Environment variables take precedence over the Settings UI. Setting `HERALD_OIDC_PROVIDER` to any value, including `disabled`, makes OIDC environment-managed. If `HERALD_OIDC_PROVIDER` is absent but the legacy v1 Platform variables are complete, Herald treats them as the Georg preset for backwards compatibility. Otherwise Herald uses the configuration saved in Settings.
+
+Client secrets entered in Settings are encrypted at rest with the deployment `HERALD_SECRET_KEY`; they are write-only in the UI and must never be pasted into tickets, logs, or documentation. Leaving the secret field blank preserves the currently saved secret.
+
 ## Backup and restore
 
 SQLite uses WAL mode. The safest backup is a consistent SQLite backup while the app is running:
@@ -72,7 +114,7 @@ For a cold offline backup, stopping the container and copying the entire `data` 
 
 ## Local admin break-glass
 
-If all administrators are locked out and Platform OIDC is unavailable or misconfigured, use local operator access to the host. Create or reactivate a local admin through a documented CLI/admin command once implemented. Until that command exists, restore from backup or use a Python shell inside the container to update `users.is_active` and role directly, then rotate credentials. Record the incident, reason, operator, and time in the church's operational log.
+If all administrators are locked out and OIDC is unavailable or misconfigured, use the always-available local break-glass admin path first. If that is also unavailable, use local operator access to the host. Create or reactivate a local admin through a documented CLI/admin command once implemented. Until that command exists, restore from backup or use a Python shell inside the container to update `users.is_active` and role directly, then rotate credentials. Record the incident, reason, operator, and time in the church's operational log.
 
 ## Incident notes
 

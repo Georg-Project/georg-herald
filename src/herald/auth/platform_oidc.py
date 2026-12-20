@@ -14,12 +14,14 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote_plus
 
 import httpx
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from herald.auth.oidc_config import OIDCRuntimeConfig
 from herald.config import HeraldSettings
 from herald.db.models import UserRole
 
@@ -84,6 +86,7 @@ def build_authorization_url(
     entry: OIDCState,
     authorization_endpoint: str,
     redirect_uri: str,
+    client_id: str | None = None,
 ) -> str:
     from urllib.parse import urlencode
 
@@ -95,7 +98,7 @@ def build_authorization_url(
     )
     params = {
         "response_type": "code",
-        "client_id": settings.platform_oidc_client_id,
+        "client_id": client_id or settings.platform_oidc_client_id,
         "redirect_uri": redirect_uri,
         "scope": "openid profile email",
         "state": entry.state,
@@ -103,7 +106,8 @@ def build_authorization_url(
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
-    return f"{authorization_endpoint}?{urlencode(params)}"
+    separator = "&" if "?" in authorization_endpoint else "?"
+    return f"{authorization_endpoint}{separator}{urlencode(params)}"
 
 
 def _b64url_decode(value: str) -> bytes:
@@ -189,17 +193,27 @@ def _verify_signature(
     raise OIDCError(f"unsupported alg: {alg}")
 
 
-def validate_id_token(
+def _claim_value(claims: dict[str, Any], name: str) -> Any:
+    """Return a flat or Georg-namespaced claim value, rejecting conflicting duplicates."""
+    flat = claims.get(name)
+    namespaced = claims.get(f"https://georg.org/claims/{name}")
+    if flat is not None and namespaced is not None and flat != namespaced:
+        raise OIDCError(f"conflicting {name} claims")
+    return flat if flat is not None else namespaced
+
+
+def validate_oidc_id_token(
     token: str,
-    settings: HeraldSettings,
+    config: OIDCRuntimeConfig,
     jwks_cache: JWKSCache,
     expected_nonce: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Validate a Platform id_token offline. Raises OIDCError on any failure.
+    """Validate an OIDC id_token offline for a runtime provider configuration.
 
-    Enforces: signature (RS256/ES256), issuer, audience, expiry, single-org
-    pinning (org_id must match settings.platform_org_id), and nonce if given.
+    Enforces signature (RS256/ES256), issuer, audience, expiry, and nonce. Georg
+    additionally pins ``org_id``; custom providers require ``email_verified`` and
+    enforce the configured email domain when present.
     """
     try:
         header_b64, payload_b64, signature_b64 = token.split(".")
@@ -221,23 +235,61 @@ def validate_id_token(
         raise OIDCError("invalid signature")
 
     current = int(time.time()) if now is None else now
-    if claims.get("iss") != settings.platform_oidc_issuer:
+    if claims.get("iss") != config.issuer:
         raise OIDCError("issuer mismatch")
     if int(claims.get("exp", 0)) < current:
         raise OIDCError("token expired")
     aud = claims.get("aud")
-    client_id = settings.platform_oidc_client_id
+    client_id = config.client_id
     if isinstance(aud, list):
         if client_id not in aud:
             raise OIDCError("audience mismatch")
     elif aud != client_id:
         raise OIDCError("audience mismatch")
-    # Single-org pinning: fail closed on missing or mismatched org_id.
-    if not settings.platform_org_id or claims.get("org_id") != settings.platform_org_id:
-        raise OIDCError("org_id mismatch")
+    if config.provider == "georg":
+        # Single-org pinning: fail closed on missing or mismatched org_id.
+        if not config.platform_org_id or _claim_value(claims, "org_id") != config.platform_org_id:
+            raise OIDCError("org_id mismatch")
+    elif config.provider == "custom":
+        if claims.get("email_verified") is not True:
+            raise OIDCError("email_verified required")
+        domain = (config.allowed_domain or "").strip().lower().lstrip("@")
+        if domain:
+            email = str(claims.get("email") or "").lower()
+            if not email.endswith(f"@{domain}"):
+                raise OIDCError("email domain mismatch")
     if expected_nonce is not None and claims.get("nonce") != expected_nonce:
         raise OIDCError("nonce mismatch")
     return dict(claims)
+
+
+def validate_id_token(
+    token: str,
+    settings: HeraldSettings,
+    jwks_cache: JWKSCache,
+    expected_nonce: str | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Backwards-compatible DEC-003 v1 Platform token validation wrapper."""
+    config = OIDCRuntimeConfig(
+        provider="georg",
+        issuer=settings.platform_oidc_issuer,
+        client_id=settings.platform_oidc_client_id,
+        client_secret=settings.platform_oidc_client_secret,
+        platform_org_id=settings.platform_org_id,
+        platform_api_url=settings.platform_api_url,
+        source="legacy-env",
+    )
+    return validate_oidc_id_token(token, config, jwks_cache, expected_nonce, now)
+
+
+def platform_role_from_claims(claims: dict[str, Any]) -> str | None:
+    """Extract the Georg platform role, preferring the durable namespaced claim."""
+    role = _claim_value(claims, "org_role")
+    if role is not None:
+        return str(role)
+    legacy = claims.get("platform_role") or claims.get("role")
+    return str(legacy) if legacy is not None else None
 
 
 _ROLE_MAP = {
@@ -254,6 +306,12 @@ def map_platform_role(platform_role: str | None) -> UserRole:
     if role is None:
         raise OIDCError("unknown platform role")
     return role
+
+
+def oauth_basic_authorization_header(client_id: str, client_secret: str) -> str:
+    """Build an RFC 6749 Basic authorization header with form-encoded parts."""
+    userpass = f"{quote_plus(client_id, safe='')}:{quote_plus(client_secret, safe='')}"
+    return "Basic " + base64.b64encode(userpass.encode("utf-8")).decode("ascii")
 
 
 def build_logout_url(

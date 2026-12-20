@@ -36,6 +36,12 @@ class HeraldSettings(BaseSettings):
     mpc_restart_window_seconds: int = Field(default=20, ge=1)
     mpc_max_restarts: int = Field(default=3, ge=0)
 
+    oidc_provider: str | None = None
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_allowed_domain: str | None = None
+
     platform_oidc_issuer: str | None = None
     platform_oidc_client_id: str | None = None
     platform_oidc_client_secret: str | None = None
@@ -44,12 +50,15 @@ class HeraldSettings(BaseSettings):
 
     @property
     def platform_enabled(self) -> bool:
-        return bool(
-            self.platform_oidc_issuer
-            and self.platform_oidc_client_id
-            and self.platform_org_id
-            and self.platform_api_url
-        )
+        explicit_provider = (self.oidc_provider or "").strip().lower()
+        if explicit_provider in ("disabled", "custom"):
+            return False
+        issuer = self.platform_oidc_issuer
+        client_id = self.platform_oidc_client_id
+        if explicit_provider == "georg":
+            issuer = self.oidc_issuer or self.platform_oidc_issuer
+            client_id = self.oidc_client_id or self.platform_oidc_client_id
+        return bool(issuer and client_id and self.platform_org_id and self.platform_api_url)
 
     @property
     def mode(self) -> str:
