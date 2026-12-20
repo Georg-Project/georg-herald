@@ -33,6 +33,8 @@ herald.example.org {
 
 Caddy obtains and renews certificates automatically when DNS points to the host and ports 80/443 are reachable.
 
+A production-ready Caddyfile ships in `deploy/Caddyfile` (used by `docker-compose.prod.yml`). Beyond reverse proxying it sets a Content-Security-Policy that the in-browser audio recorder depends on: `script-src 'self' 'unsafe-inline'` for the recorder's inline scripts and `media-src 'self' blob:` for playback of in-progress recordings. If you write your own reverse proxy configuration instead, preserve those two allowances or recording and playback preview will silently break.
+
 ### Cloudflare Tunnel
 
 Create a tunnel, route `herald.example.org` to `http://localhost:8000`, and run `cloudflared` on the host. Use the public tunnel hostname as `HERALD_BASE_URL`. Keep the tunnel token outside the repository.
@@ -113,6 +115,34 @@ curl -fsS http://localhost:8000/healthz
 ```
 
 A host is safe only when no non-stale blast has `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED` recipients. Work older than `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` is reported as wedged but does not hold the host awake forever. `deploy/idle-watchdog.sh`, `deploy/herald-idle-watchdog.service`, and `deploy/herald-idle-watchdog.timer` are reference implementations only: they are off unless the operator deliberately installs them and sets `HERALD_IDLE_SHUTDOWN_COMMAND`.
+
+### Reference idle watchdog
+
+Install on the host (not in the container):
+
+```bash
+sudo install -m 0755 deploy/idle-watchdog.sh /usr/local/sbin/herald-idle-watchdog
+sudo install -m 0644 deploy/herald-idle-watchdog.service deploy/herald-idle-watchdog.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+# Edit /etc/systemd/system/herald-idle-watchdog.service first (see below), then:
+sudo systemctl enable --now herald-idle-watchdog.timer
+```
+
+The watchdog runs one idle check per timer firing (every 5 minutes after a 10-minute post-boot delay) and layers these safety rails:
+
+- **Consecutive idle checks required.** `HERALD_IDLE_REQUIRED_CHECKS` (default 3) consecutive idle results are required before shutdown. The counter persists in `HERALD_IDLE_STATE_FILE` (default `/run/herald-idle-watchdog/idle.count`, created by the unit's `RuntimeDirectory=herald-idle-watchdog`) and resets to zero on any busy check or check error, so a single transient gap between blasts never triggers premature shutdown.
+- **Minimum host uptime.** Shutdown is blocked until the host has been up at least `HERALD_IDLE_MIN_UPTIME_SECONDS` (default 600) per `/proc/uptime`, so a freshly booted host never powers off before an administrator can log in and start a blast.
+- **Fail-safe shutdown command.** Nothing is ever powered off unless `HERALD_IDLE_SHUTDOWN_COMMAND` is explicitly set (for example `systemctl poweroff`). Unset, the watchdog only logs idle-safe state.
+- **Dry-run validation.** `--dry-run` or `HERALD_IDLE_DRY_RUN=1` logs exactly what would happen without executing the shutdown command. Always validate a new installation this way first:
+
+```bash
+sudo HERALD_IDLE_DRY_RUN=1 /usr/local/sbin/herald-idle-watchdog --dry-run
+journalctl -u herald-idle-watchdog.service
+```
+
+- **Check mechanism.** By default the watchdog runs `docker compose ... exec -T herald python -m herald.idle_check` in `HERALD_COMPOSE_DIR` (default `/opt/georg-herald/deploy`). Alternatively set `HERALD_IDLE_HEALTHZ_URL` (for example `http://127.0.0.1:8000/healthz`, or the public HTTPS URL) to check the HTTP health endpoint instead; the response must contain `"idle_safe": true`. The HTTP form is useful when Docker is not available to the watchdog user or when checking a remote host.
+
+After the shutdown command is invoked once, the counter resets, so the command runs at most once per threshold crossing even if the host stays up.
 
 When SMS is enabled, sleeping does not require an additional webhook queue. Plivo enforces `STOP`/`UNSTOP` carrier-side even while Herald is asleep and rejects blocked outbound SMS at zero cost with `error_code=200`. On startup Herald pulls outbound DND-blocked message metadata since the sender-scoped `last_sms_reconciled_at` watermark (or the configured lookback on first run or sender change), mirrors each blocked recipient for the configured Herald sender into SMS DNC, and atomically advances the watermark. A saved SMS draft is reconciled against its own saved sender even if the configured sender changed after drafting. It repeats this best-effort reconciliation before dispatching an SMS blast; transient sync failures do not block sending because Plivo remains the enforcement layer. Live inbound keyword webhooks and outbound status callbacks with `ErrorCode=200` continue to update DNC immediately when the host is awake. Voice-only blasts are unaffected. A missed `UNSTOP` while asleep may leave a conservative local opt-out until a later live webhook or admin action.
 

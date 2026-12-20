@@ -1,9 +1,14 @@
-# Optional reference systemd timer. Install only on self-hosted hosts that
-# intentionally use idle-shutdown; do not install for Georg-hosted always-on Herald.
+# Optional reference systemd timer for self-hosted Herald idle-shutdown.
+# Install ONLY on self-hosted hosts that intentionally use idle-shutdown;
+# do not install for Georg-hosted always-on Herald.
+# See herald-idle-watchdog.service for install steps.
 [Unit]
 Description=Run Herald idle shutdown watchdog periodically
+Documentation=https://github.com/Georg-Project/georg-herald/blob/main/docs/runbooks/self-hosting.md
 
 [Timer]
+# First check 10 minutes after boot (also inside the 600s default minimum-uptime
+# grace window enforced by the watchdog itself), then every 5 minutes.
 OnBootSec=10min
 OnUnitActiveSec=5min
 Persistent=true

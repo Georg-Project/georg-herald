@@ -16,6 +16,8 @@ Each deployment is one isolated SQLite database per church. SQLite runs with `jo
 
 Users upload audio or record it in the browser. Uploaded media is stored in the data directory, normalized when needed with ffmpeg, duration-probed, and represented as an `AudioAsset`. Plivo playback uses short-lived HMAC-signed HTTPS media URLs rather than public permanent object URLs. Raw media belongs to the church and remains local to the deployment.
 
+The in-browser recorder uses inline scripts and plays back in-progress recordings through `blob:` object URLs. The reference Caddy reverse proxy (`deploy/Caddyfile`) therefore sets a Content-Security-Policy of `script-src 'self' 'unsafe-inline'` and `media-src 'self' blob:` (plus restrictive defaults elsewhere); any alternative reverse proxy must permit the same or the recorder will break.
+
 ### Plivo MPC voice engine
 
 Voice delivery uses Plivo Multiparty Call (MPC) as the primary mechanism. Calls use `stay_alone=true` so the MPC remains alive while voicemail detection and restart decisions occur. `participant-speak-events` webhooks (`ParticipantSpeakStart` and `ParticipantSpeakStop`) give a timing signal that lets Herald restart audio within an early detection window when the recipient side begins speaking. The default policy is a 20-second early window and at most 3 restarts; both are configurable. Native answering-machine detection remains a fallback because it is simpler but introduces live-human delay and add-on cost.
@@ -46,11 +48,20 @@ The Georg preset pins the configured `org_id`; tokens for another organization a
 
 Paid hosting orchestration, billing, metered spend caps, and Georg-managed Plivo sub-accounts remain external to this public AGPL repository. The telephony protocol is the seam that can later admit an externally managed provider implementation without coupling core blast logic to Platform.
 
+## Church onboarding (DEC-004 v1)
+
+Georg `DEC-004` defines two onboarding paths for the same Herald software:
+
+- **Georg-hosted (Day-1 default):** the Georg operator concierge-provisions each church — organization and enabled products in Georg Platform, a per-church org-scoped OIDC client, isolated always-on service endpoints on Georg-managed subdomains, and one Org-Admin invite link. Hosted churches initially bring their own Plivo account (BYO Plivo), preserving the `TelephonyProvider` seam for future Georg-managed sub-accounts. Voice works on day 1; SMS sits behind the A2P 10DLC readiness checklist. Nothing in this path is required by the software in this repository: provisioning, billing, and hosting orchestration remain outside it.
+- **Hybrid self-hosted:** a church may self-host Herald and either keep it fully standalone (OIDC `Disabled`) or attach it to the Georg Platform login through the `DEC-003` v2 selector (`Georg` preset or `Custom OIDC URL`), retaining the local break-glass admin. Migrating from hosted to self-hosted (or back) is a configuration change with zero data loss in either direction.
+
 ## Georg-hosted versus self-hosted availability
 
 Georg-hosted Herald is operated **always-on** for instant responsiveness and uninterrupted provider webhooks. The optional idle-shutdown mechanism is for self-hosted installations only.
 
 A self-hosted host may sleep when `python -m herald.idle_check` or `/healthz` reports `idle_safe=true`: no non-stale blast has recipients in `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED`. `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) bounds the blast age that can hold a host awake; older wedged blasts are counted as `wedged_blasts` so operators can investigate them, but they cannot keep the machine awake indefinitely. Sleeping does not bypass SMS consent enforcement because Plivo blocks stopped recipients carrier-side; startup and pre-blast reconciliation mirror the resulting zero-cost `error_code=200` blocks into local DNC before further SMS sends.
+
+The reference watchdog in `deploy/` hardens this further: it requires a configurable number of **consecutive** idle checks (default 3, persisted across timer runs and reset on any busy check or error) so a transient gap between blasts never triggers premature shutdown, enforces a **minimum host uptime** grace window (default 600 seconds) so a freshly booted host never powers off before an administrator can log in, supports `--dry-run` for validation, and is fail-safe — it never shuts anything down unless `HERALD_IDLE_SHUTDOWN_COMMAND` is deliberately configured. See the [self-hosting runbook](runbooks/self-hosting.md#availability-model-and-optional-idle-shutdown).
 
 ## PII minimization and data protection
 
