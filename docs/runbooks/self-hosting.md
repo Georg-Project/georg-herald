@@ -48,7 +48,7 @@ Choose one path:
 - **Plivo DID:** rent a US number in Plivo and use it as caller ID. This normally provides the strongest STIR/SHAKEN attestation (Attestation A) but is not the church's existing number.
 - **Verified Caller ID:** verify the church's existing US number through Plivo's OTP flow. This preserves familiarity but generally produces Attestation B. Use conservative CPS pacing and watch spam/answer performance.
 
-Store credentials only through the application settings UI once implemented; they are encrypted at rest. Never place live Plivo credentials in git or documentation.
+Store credentials only through the application settings UI; they are encrypted at rest. Never place live Plivo credentials in git or documentation.
 
 ### US SMS A2P 10DLC checklist
 
@@ -151,6 +151,18 @@ When SMS is enabled, sleeping does not require an additional webhook queue. Pliv
 
 ## Backup and restore
 
+> **Documented assumption (untested on live restore).** Verify this procedure in a clean scratch container before relying on it for production disaster recovery.
+
+### External Dependencies & Non-Recreatable Assets
+
+| Asset | Purpose | Location | Owner | Recovery |
+|---|---|---|---|---|
+| `HERALD_SECRET_KEY` | Fernet/HKDF encryption & signed media URLs | host `.env` + church secret store | church operator | Non-recreatable — losing it makes encrypted Plivo creds & phone fields unreadable |
+| SQLite WAL DB (`data/herald.db`) & audio uploads (`data/media/`) | church settings, DNC, blast history, audio | local `./data` volume + backups | church operator | Restore consistent `sqlite3 .backup` + `data/media`, remove stale `-wal`/`-shm`, run `alembic upgrade head` |
+| BYO Plivo account & DID / Verified Caller ID / 10DLC campaign | voice MPC & SMS delivery + carrier-side DND | Plivo console | church operator | Re-enter creds in Settings UI & re-point webhooks |
+| DNS & Reverse Proxy / TLS (Caddy or Cloudflare Tunnel) | public HTTPS ingress for UI & webhooks | church DNS/host | church operator | Restore DNS `A`/tunnel record so Caddy re-issues ACME certs |
+| Optional OIDC IdP (Georg `https://id.georg.church` or custom issuer) | SSO | IdP provider | Georg Platform or church IT | Local break-glass admin remains available during IdP outage |
+
 SQLite uses WAL mode. The safest backup is a consistent SQLite backup while the app is running:
 
 ```bash
@@ -163,7 +175,13 @@ For a cold offline backup, stopping the container and copying the entire `data` 
 
 ## Local admin break-glass
 
-If all administrators are locked out and OIDC is unavailable or misconfigured, use the always-available local break-glass admin path first. If that is also unavailable, use local operator access to the host. Create or reactivate a local admin through a documented CLI/admin command once implemented. Until that command exists, restore from backup or use a Python shell inside the container to update `users.is_active` and role directly, then rotate credentials. Record the incident, reason, operator, and time in the church's operational log.
+If all administrators are locked out and OIDC is unavailable or misconfigured, use the always-available local break-glass admin path first. The live break-glass CLI creates or reactivates a local admin:
+
+```bash
+docker compose exec herald python -m herald.auth.cli create-admin --email admin@example.org
+```
+
+Direct database/Python shell reactivation (updating `users.is_active` and role inside the container) is only a fallback if the CLI is unavailable. Record the incident, reason, operator, and time in the church's operational log.
 
 ## Incident notes
 
