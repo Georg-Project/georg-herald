@@ -1,0 +1,89 @@
+"""Tests for scripts/check_docs.py — against the real repo and synthetic failing fixtures."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import check_docs  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_real_repo_passes_with_nonzero_scan():
+    errors, count = check_docs.run(REPO_ROOT)
+    assert count > 0, "must scan at least one file"
+    assert errors == [], f"real repo should pass, got: {errors}"
+
+
+def _write(tmp_path: Path, rel: str, content: str) -> None:
+    p = tmp_path / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+
+
+def test_broken_relative_link_fails(tmp_path):
+    _write(tmp_path, "docs/guide.md", "See [missing](does-not-exist.md).")
+    errors, count = check_docs.run(tmp_path)
+    assert count > 0
+    assert any("broken relative link" in e for e in errors)
+
+
+def test_valid_relative_link_passes(tmp_path):
+    _write(tmp_path, "docs/guide.md", "See [other](other.md) and [up](../README.md#x).")
+    _write(tmp_path, "docs/other.md", "content")
+    _write(tmp_path, "README.md", "readme")
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
+
+
+def test_duplicate_open_question_id_fails(tmp_path):
+    _write(tmp_path, "docs/open-questions.md", (
+        "| ID | Question |\n|---|---|\n"
+        "| Q-001 | first |\n"
+        "| Q-001 | duplicate |\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert any("duplicate open-question ID: Q-001" in e for e in errors)
+
+
+def test_duplicate_lt_id_fails(tmp_path):
+    _write(tmp_path, "docs/recovery-findings.md", (
+        "| ID | Summary |\n|---|---|\n"
+        "| LT-1 | first |\n"
+        "| LT-1 | duplicate |\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert any("duplicate recovery-finding ID: LT-1" in e for e in errors)
+
+
+def test_duplicate_adr_id_fails(tmp_path):
+    _write(tmp_path, "docs/adr/0001-first.md", "a")
+    _write(tmp_path, "docs/adr/0001-second.md", "b")
+    errors, _ = check_docs.run(tmp_path)
+    assert any("duplicate ADR ID: 0001" in e for e in errors)
+
+
+def test_retired_term_fails(tmp_path):
+    _write(tmp_path, "docs/guide.md", "This referenced Georg Passwords historically.")
+    errors, _ = check_docs.run(tmp_path)
+    assert any("retired term" in e and "Georg Passwords" in e for e in errors)
+
+
+def test_retired_term_slug_fails(tmp_path):
+    _write(tmp_path, "docs/guide.md", "see georg-passwords repo")
+    errors, _ = check_docs.run(tmp_path)
+    assert any("retired term" in e for e in errors)
+
+
+def test_documented_exception_passes(tmp_path):
+    _write(tmp_path, "docs/guide.md",
+           "Historical note about Georg Passwords. <!-- retired-term-ok -->")
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
+
+
+def test_empty_directory_fails(tmp_path):
+    errors, count = check_docs.run(tmp_path)
+    assert count == 0
+    assert any("0 documentation files scanned" in e for e in errors)

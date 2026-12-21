@@ -4,6 +4,8 @@
 
 Accepted — 2026-12-19
 
+**Provenance:** `owner-approved` — Project owner (Xan), 2026-12-19. Durable sources: V1 ChMS scope decision & PRs #1, #2 (`Georg-Project/georg-herald`).
+
 ## Context
 
 Churches often keep member and household contact data in a church management system (ChMS). ACS Technologies Realm is an important target, but Realm does not currently offer a public API available to ordinary self-hosted deployments. Requiring a live Realm integration would therefore block V1 and couple basic blast functionality to unavailable partner credentials.
@@ -20,6 +22,11 @@ V1 ships these ingestion paths:
 - `RealmApiProvider` as a feature-flagged stub implementing the same protocol. It is disabled until ACS partner API credentials and endpoint details are available.
 
 Phone normalization, E.164 validation, encryption, HMAC hashing, deduplication, DNC exclusion, blast composition, cost estimation, and UI behavior operate only on normalized protocol output. They must not depend on Realm-specific fields.
+
+## Alternatives considered
+
+- **Blocking V1 on a live Realm partner API integration** — rejected: Realm does not currently offer a public API available to ordinary self-hosted deployments, so this would block V1 indefinitely on unavailable partner credentials and terms.
+- **Coupling core blast/DNC models directly to the Realm CSV schema** — rejected: it would bake a vendor-specific export format into compliance-critical logic; instead all ingestion normalizes into provider-independent `RecipientCandidate` values behind the `ChMSProvider` protocol.
 
 ## Consequences
 

@@ -4,6 +4,8 @@
 
 Accepted — 2026-12-19
 
+**Provenance:** `owner-approved` — Project owner (Xan), 2026-12-19. Durable sources: V1 product brief & PRs #1, #3, #9 (`Georg-Project/georg-herald`).
+
 ## Context
 
 Churches need reliable voice broadcast delivery to both live answers and voicemail. Native answering-machine detection generally waits for enough audio to classify the far end, which creates an awkward delay for live humans and may incur an add-on charge. Plivo US outbound voice is approximately $0.0115/min before carrier or feature-specific charges, so an additional AMD fee materially affects cost-sensitive church broadcasts.
@@ -34,6 +36,11 @@ Use Plivo SMS in V1. Before confirmation, Herald estimates GSM-7 versus UCS-2 en
 ### Provider seam
 
 All telephony access goes through `TelephonyProvider`: MPC lifecycle, audio playback control, SMS, caller-ID verification, 10DLC readiness, and webhook signature validation. V1's production implementation is BYO Plivo. The seam intentionally leaves room for future external Georg-managed Plivo sub-accounts without changing blast, DNC, or UI logic.
+
+## Alternatives considered
+
+- **Native answering-machine detection (AMD) by default** — rejected: classification delay can cause a live recipient to hear silence or a clipped greeting, and dedicated AMD may incur an add-on charge on top of cost-sensitive per-minute voice pricing. MPC speak-event timing provides a zero-delay voicemail restart heuristic instead; native AMD remains a non-default fallback.
+- **Inbound-body-pull SMS reconciliation** — rejected: Plivo Message History is metadata-only and omits inbound bodies, so inbound `STOP`/`UNSTOP` content cannot be re-fetched after the fact. Reconciliation instead uses paginated outbound DND-block (`error_code=200`) metadata, with Plivo remaining the carrier-side enforcement layer.
 
 ## Consequences
 

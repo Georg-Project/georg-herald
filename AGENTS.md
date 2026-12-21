@@ -22,8 +22,9 @@
 
 ```bash
 pip install -e '.[dev]'
-ruff check src tests
+ruff check src tests scripts
 mypy src
+python scripts/check_docs.py
 pytest
 alembic upgrade head
 ```
@@ -45,7 +46,31 @@ This repository is the durable source of truth. Every architecture decision, ope
 
 ## Governance & Architect Charter
 
-This project adopts **Architect Charter `v1.2.0`** (source: `account-upload:account-architect-standards@1.2.0`, adopted: `2026-12-20`, parent charter: `Georg-Project/georg-architecture/CHARTER.md`, owner: Georg Herald Architect / project owner Xan). All existing rules and approval gates above are preserved and continue to apply.
+This project adopts **Architect Charter `v1.4.0`** (canonical source: `XanC/architect-standards` `ARCHITECT-CHARTER.md` `v1.4.0`; local versioned copy: [`docs/ARCHITECT-CHARTER.md`](docs/ARCHITECT-CHARTER.md); adopted: `2026-12-21`; parent charter: `Georg-Project/georg-architecture/CHARTER.md`; owner: Georg Herald Architect / project owner Xan). All existing rules and approval gates above are preserved and continue to apply. Plugins distribute the charter but do not establish adoption; the adoption record here is authoritative.
+
+### Decision history, provenance & open questions
+
+ADRs in `docs/adr/` are the authoritative decision record: context, outcome, consequences, rejected alternatives + why, and provenance (`owner-approved` / `delegated` + authority + date + durable source). Retain rejected/withdrawn/superseded records, never reuse IDs, leave withdrawal pointers, and link reversals. Track unresolved questions in [`docs/open-questions.md`](docs/open-questions.md) with stable `Q-*` IDs, status, recommendation, decision authority, and review trigger.
+
+### Documentation integrity
+
+Each durable fact has a single authoritative home: ADR = why, architecture = structure, runbooks = operations, [`docs/recovery-findings.md`](docs/recovery-findings.md) = recovery defects & irreversible gates. Link rather than duplicate. Automated checks: `python scripts/check_docs.py` (tested in `tests/test_check_docs.py`) and config template parity in `tests/test_config_templates.py`.
+
+### Independence of review
+
+Agent/bot agreement (including Devin Review) is not independent corroboration; trace evidence to origin. Distinguish verification (matches spec) from validation (meets user need). Challenge consequential assumptions with counterexamples and report missing evidence / residual uncertainty.
+
+### Implementation assignments & specification gaps
+
+Every implementation assignment uses a short 8-part worker brief (owner/scope, exclusions/edit boundaries, authoritative rules, acceptance criteria, choice/escalation limits, doc duties, checks with expected coverage, evidence to return). When a spec is silent on observable behavior or a consequential choice within delegated authority, update its authoritative doc home in the same PR, record rationale, and flag for review (completion report alone is insufficient); pause and escalate ambiguities affecting architecture, security, compatibility, or product intent.
+
+### Irreversible commitments & recovery findings
+
+Require a pre-commitment gate (decider, point of no return, prerequisites, alternatives, recovery limits, required approvals) before irreversible/costly-to-reverse commitments: `HERALD_SECRET_KEY` creation/rotation, Plivo A2P 10DLC brand/campaign/DID linkage, public webhook paths. Track unresolved recovery findings in [`docs/recovery-findings.md`](docs/recovery-findings.md) under stable `LT-*` IDs; verify authorized successors can resolve any private pointer (a pointer alone does not prove recoverability).
+
+### Validation completeness
+
+Verify prerequisites, intended inputs, and actual non-empty execution before claiming success: 0 scanned files, 0 collected tests, stale builds, or unexpected skips cannot substantiate a pass.
 
 **Local exception (deliberate):** this is a public `AGPL-3.0-only` repository (`DEC-001` / `DEC-002`). Paid hosting orchestration, billing, and private parish operational details/credentials stay outside this repository in private operational storage, referenced by safe pointer only — never committed.
 

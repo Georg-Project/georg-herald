@@ -4,6 +4,8 @@
 
 Accepted — 2026-12-19; amended for DEC-003 v2 — 2026-12-19
 
+**Provenance:** `owner-approved` — Project owner (Xan), 2026-12-19. Durable sources: `Georg-Project/georg-architecture` `DEC-001`, `DEC-002`, `DEC-003` (`v1`/`v2`) & PRs #1, #4, #8, #12 (`Georg-Project/georg-herald`).
+
 ## Context
 
 Georg architecture decisions `DEC-001`, `DEC-002`, and `DEC-003` require public product repositories to remain useful as standalone open-source software while allowing optional hosted-platform integration. Herald is public and licensed `AGPL-3.0-only`. If Platform services became mandatory, self-hosters would lose the ability to run the software and the repository would no longer be genuinely open.
@@ -23,6 +25,11 @@ OIDC state and nonce are single-use, time-limited, and browser-bound. Local brea
 A `suspended` entitlement is restrictive but non-destructive: users may view existing state and export DNC data for compliance continuity, but may not send blasts, mutate settings, import recipients, or perform destructive actions.
 
 Paid hosting orchestration, billing, customer subscription state, managed Plivo sub-accounts, and Platform metered spend caps remain outside this repository. Only narrow API contracts and configuration seams live here.
+
+## Alternatives considered
+
+- **Mandatory Georg Platform login/hosting** — rejected: it would strip self-hosters of the ability to run the software and the repository would no longer be genuinely open source.
+- **Single-provider OIDC without a custom issuer mode** — rejected: churches with existing identity providers (Google Workspace, Microsoft 365, Pocket ID) would be forced onto Georg Platform even for purely standalone deployments, contradicting standalone-first; the three-mode selector keeps Platform strictly opt-in.
 
 ## Consequences
 
