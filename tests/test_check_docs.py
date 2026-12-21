@@ -87,3 +87,42 @@ def test_empty_directory_fails(tmp_path):
     errors, count = check_docs.run(tmp_path)
     assert count == 0
     assert any("0 documentation files scanned" in e for e in errors)
+
+
+def test_link_with_title_passes_when_valid(tmp_path):
+    _write(tmp_path, "docs/guide.md", 'See [other](other.md "a title").')
+    _write(tmp_path, "docs/other.md", "content")
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
+
+
+def test_link_syntax_in_code_examples_ignored(tmp_path):
+    _write(tmp_path, "docs/guide.md", (
+        "Example: `[text](placeholder.md)` inline.\n"
+        "```\n[text](fenced-placeholder.md)\n```\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
+
+
+def test_broken_reference_style_link_fails(tmp_path):
+    _write(tmp_path, "docs/guide.md", "See [x][ref].\n\n[ref]: missing-target.md\n")
+    errors, _ = check_docs.run(tmp_path)
+    assert any("missing-target.md" in e for e in errors)
+
+
+def test_valid_reference_style_link_passes(tmp_path):
+    _write(tmp_path, "docs/guide.md", "See [x][ref].\n\n[ref]: other.md\n")
+    _write(tmp_path, "docs/other.md", "content")
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
+
+
+def test_indented_duplicate_register_row_fails(tmp_path):
+    _write(tmp_path, "docs/open-questions.md", (
+        "| ID | Question |\n|---|---|\n"
+        "| Q-001 | first |\n"
+        "  | Q-001 | indented duplicate |\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert any("duplicate open-question ID: Q-001" in e for e in errors)
