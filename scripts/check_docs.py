@@ -21,8 +21,9 @@ ALLOWED_HISTORICAL: list[str] = []  # explicit documented allowlist, empty by de
 EXCEPTION_MARKER = "retired-term-ok"
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-REF_DEF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)")
-INLINE_CODE_RE = re.compile(r"`[^`]*`")
+REF_DEF_RE = re.compile(r"^ {0,3}\[[^\]]+\]:\s*(\S+)")
+INLINE_CODE_RE = re.compile(r"(?<!\\)`[^`]*`")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 ADR_RE = re.compile(r"^(\d{4})-")
 
 
@@ -42,13 +43,20 @@ def prose_lines(text: str) -> list[str]:
     """Return lines with fenced code blocks dropped and inline code spans removed,
     preserving line numbering so examples don't count as live links."""
     out = []
-    in_fence = False
+    fence: str | None = None
     for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        m = FENCE_RE.match(line)
+        if fence is None:
+            if m:
+                fence = m.group(1)
+                out.append("")
+                continue
+        else:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                fence = None
             out.append("")
             continue
-        out.append("" if in_fence else INLINE_CODE_RE.sub("", line))
+        out.append(INLINE_CODE_RE.sub("", line))
     return out
 
 
@@ -114,7 +122,7 @@ def check_ids(root: Path) -> list[str]:
         # only count IDs in the leading ID column of table rows
         ids = []
         for line in oq.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"\s*\|\s*(Q-\d{3})\s*\|", line)
+            m = re.match(r" {0,3}\|\s*(Q-\d{3})\s*\|", line)
             if m:
                 ids.append(m.group(1))
         errors.extend(_dup_check(ids, "open-question"))
@@ -123,7 +131,7 @@ def check_ids(root: Path) -> list[str]:
     if rf.exists():
         ids = []
         for line in rf.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"\s*\|\s*(LT-\d+)\s*\|", line)
+            m = re.match(r" {0,3}\|\s*(LT-\d+)\s*\|", line)
             if m:
                 ids.append(m.group(1))
         errors.extend(_dup_check(ids, "recovery-finding"))

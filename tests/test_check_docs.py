@@ -126,3 +126,39 @@ def test_indented_duplicate_register_row_fails(tmp_path):
     ))
     errors, _ = check_docs.run(tmp_path)
     assert any("duplicate open-question ID: Q-001" in e for e in errors)
+
+
+def test_four_backtick_fence_with_inner_triple_backticks(tmp_path):
+    _write(tmp_path, "docs/guide.md", (
+        "````\nexample outer\n```\ninner fence example\n```\n"
+        "still example [x](placeholder.md)\n````\n"
+        "live link after close: [ok](other.md)\n"
+    ))
+    _write(tmp_path, "docs/other.md", "content")
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
+
+
+def test_link_between_escaped_backticks_still_checked(tmp_path):
+    _write(tmp_path, "docs/guide.md", "pre \\`[x](missing.md)\\` post\n")
+    errors, _ = check_docs.run(tmp_path)
+    assert any("missing.md" in e for e in errors)
+
+
+def test_deeply_indented_register_example_not_counted(tmp_path):
+    _write(tmp_path, "docs/open-questions.md", (
+        "| ID | Question |\n|---|---|\n"
+        "| Q-001 | first |\n"
+        "\n"
+        "    | Q-001 | four-space indented code example, not a row |\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert not any("duplicate" in e for e in errors)
+
+
+def test_deeply_indented_ref_def_example_ignored(tmp_path):
+    _write(tmp_path, "docs/guide.md", (
+        "text\n\n    [ref]: placeholder.md\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert errors == []
