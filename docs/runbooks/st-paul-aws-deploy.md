@@ -196,13 +196,24 @@ operational storage.
 **Private operational storage pointer:** `TBD` — target: St. Paul's **Georg
 Vault** once live. It will hold host/network/IAM references, the SSH/SSM
 recovery procedure, and `HERALD_SECRET_KEY` backup confirmation. Never commit
-those values to this repository.
+those values to this repository. **A private pointer alone does not prove
+recoverability** — once Georg Vault is live, an authorized successor must
+independently verify they can resolve the reference.
 
-**Held Loss Test items** (targeting St. Paul's Georg Vault):
+Recovery findings `LT-1` (offline `HERALD_SECRET_KEY` backup + host recovery
+procedure) and `LT-2` (off-host backup sync + clean-container restore
+rehearsal), along with the irreversible-commitment pre-gates
+(`HERALD_SECRET_KEY` rotation, Plivo A2P 10DLC registration, public webhook
+paths, production migrations), are tracked authoritatively in
+[`../recovery-findings.md`](../recovery-findings.md) — see that file for
+status, verification criteria, and closure evidence rather than duplicating
+them here.
 
-- `LT-1` *(open / held)*: Confirm offline backup of `HERALD_SECRET_KEY` in
-  St. Paul's Georg Vault and document the non-VM SSH/SSM host recovery
-  procedure there.
-- `LT-2` *(open / held)*: Automate off-host backup sync for `data/backups/` +
-  `data/media/` and run a safe clean-container restore rehearsal
-  (synthetic/non-production data only).
+**Remaining manual checks & owners:**
+
+| Check | Owner | Status |
+|-------|-------|--------|
+| Live Plivo test voice call (MPC answer/voicemail behavior) | Xan / parish operator | pending — before first live blast |
+| A2P 10DLC carrier approval verification (`sms_10dlc_status = verified`) | Xan / parish operator | pending — gates all SMS sending |
+| Live Caddy ACME certificate issuance for `herald.stpaulaustin.org` | Xan / parish operator | verify at first launch (step 4) |
+| Off-host backup restore rehearsal in clean container | Xan / parish operator | open / held — see `LT-2` in [`../recovery-findings.md`](../recovery-findings.md) |
