@@ -162,3 +162,21 @@ def test_deeply_indented_ref_def_example_ignored(tmp_path):
     ))
     errors, _ = check_docs.run(tmp_path)
     assert errors == []
+
+
+def test_indented_tilde_example_not_a_fence(tmp_path):
+    _write(tmp_path, "docs/guide.md", (
+        "text\n\n    ~~~\n    example, not a fence\n\n[x](missing.md)\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert any("missing.md" in e for e in errors)
+
+
+def test_tilde_close_with_trailing_text_not_a_close(tmp_path):
+    _write(tmp_path, "docs/guide.md", (
+        "~~~\nexample\n~~~ trailing text, still inside\n"
+        "[y](inner-placeholder.md)\n~~~\n[x](missing.md)\n"
+    ))
+    errors, _ = check_docs.run(tmp_path)
+    assert any("missing.md" in e for e in errors)
+    assert not any("inner-placeholder" in e for e in errors)

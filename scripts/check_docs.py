@@ -23,7 +23,8 @@ EXCEPTION_MARKER = "retired-term-ok"
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 REF_DEF_RE = re.compile(r"^ {0,3}\[[^\]]+\]:\s*(\S+)")
 INLINE_CODE_RE = re.compile(r"(?<!\\)`[^`]*`")
-FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
 ADR_RE = re.compile(r"^(\d{4})-")
 
 
@@ -52,7 +53,8 @@ def prose_lines(text: str) -> list[str]:
                 out.append("")
                 continue
         else:
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            close = FENCE_CLOSE_RE.match(line)
+            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence):
                 fence = None
             out.append("")
             continue
