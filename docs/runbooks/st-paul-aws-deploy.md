@@ -29,6 +29,10 @@ Create an `A` record pointing `herald.stpaulaustin.org` at the static IP.
 Caddy cannot complete the Let's Encrypt challenge until DNS resolves, so do
 this before first launch.
 
+If DNS is managed in Cloudflare, set the `A` record to **DNS only (grey cloud /
+Proxy OFF)** so Caddy can complete Let's Encrypt ACME directly and Plivo
+webhooks are not interfered with by the Cloudflare proxy/WAF.
+
 ## 3. Install Docker
 
 ```bash
@@ -132,6 +136,11 @@ Nightly cron on the host:
 Use `sqlite3 .backup` (not a raw file copy) so the snapshot is consistent with
 WAL. Copy backups off-host weekly (e.g. `scp` or S3 sync).
 
+**Tested vs. assumed:** the nightly on-host `sqlite3 .backup` cron is
+configured. Off-host backup sync and full restore are **documented assumptions
+(untested)** and are currently **open/held** pending St. Paul's **Georg Vault**
+going live — see §12 below.
+
 Restore: stop the stack, replace `data/herald.db` with the backup, remove any
 stale `herald.db-wal`/`herald.db-shm`, and `docker compose --env-file .env.prod -f docker-compose.prod.yml up -d`.
 
@@ -176,3 +185,24 @@ journalctl -u herald-idle-watchdog.service   # inspect check history
 ```
 
 Do not enable this on Georg-hosted Herald. The default sanity timeout is 120 minutes and can be changed with `HERALD_IDLE_SANITY_TIMEOUT_MINUTES`.
+
+## 12. Private operational inventory & held Loss Test items
+
+This public `AGPL-3.0-only` repository contains **zero private values** — no
+AWS account IDs, instance IDs, Elastic IPs, security group IDs, IAM usernames,
+SSH key paths, phone numbers, or secrets. Those live only in private
+operational storage.
+
+**Private operational storage pointer:** `TBD` — target: St. Paul's **Georg
+Vault** once live. It will hold host/network/IAM references, the SSH/SSM
+recovery procedure, and `HERALD_SECRET_KEY` backup confirmation. Never commit
+those values to this repository.
+
+**Held Loss Test items** (targeting St. Paul's Georg Vault):
+
+- `LT-1` *(open / held)*: Confirm offline backup of `HERALD_SECRET_KEY` in
+  St. Paul's Georg Vault and document the non-VM SSH/SSM host recovery
+  procedure there.
+- `LT-2` *(open / held)*: Automate off-host backup sync for `data/backups/` +
+  `data/media/` and run a safe clean-container restore rehearsal
+  (synthetic/non-production data only).
