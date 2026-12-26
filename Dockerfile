@@ -1,3 +1,10 @@
+FROM python:3.12-slim AS source-builder
+
+WORKDIR /src
+COPY . .
+RUN python scripts/build_source_tarball.py --source-dir /src --output /tmp/source.tar.gz \
+    && test -s /tmp/source.tar.gz
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -8,6 +15,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY --from=source-builder /tmp/source.tar.gz /app/source.tar.gz
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY alembic.ini ./alembic.ini
