@@ -8,6 +8,7 @@
    - `HERALD_BASE_URL`: the public HTTPS URL Plivo can reach, for example `https://herald.example.org`.
    - optionally `HERALD_DATABASE_URL` and `HERALD_DATA_DIR` if not using defaults.
    - optionally `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) and `HERALD_SMS_RECONCILE_LOOKBACK_DAYS` (default 30).
+   - optionally `HERALD_SMS_ENABLED` (default `false`). Herald starts voice-only: SMS composer controls, 10DLC readiness, SMS DNC entries, and startup SMS reconciliation are inactive until you opt in with `HERALD_SMS_ENABLED=true`. All SMS code and schema are preserved either way; only set this once you intend to complete A2P 10DLC registration (see the checklist below).
    - optionally `HERALD_SOURCE_TARBALL_PATH` (default `/app/source.tar.gz`) if the AGPL source artifact is stored elsewhere.
 3. Start the service:
 

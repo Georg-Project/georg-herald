@@ -47,6 +47,7 @@ def env(tmp_path: Path):
         secret_key="test-secret",
         base_url="https://herald.test",
         default_cps=1000.0,  # fast tests
+        sms_enabled=True,
         max_recipients_per_blast=5,
         max_spend_usd_per_blast=25.0,
         recipient_retention_days=14,

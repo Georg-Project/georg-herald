@@ -99,6 +99,8 @@ class BlastOrchestrator:
         max_spend_usd: float | None = None,
         created_by_id: str | None = None,
     ) -> Blast:
+        if channel == BlastChannel.SMS and not self._settings.sms_enabled:
+            raise BlastStateError("SMS blasts are disabled in this deployment")
         if len(candidates) > self._settings.max_recipients_per_blast:
             raise BlastCapExceededError(
                 "candidate count exceeds max recipients per blast",
@@ -276,6 +278,8 @@ class BlastOrchestrator:
             raise BlastStateError("blast is not in DRAFT status")
         if not self._verify_confirmation(blast_id, confirmation_token):
             raise BlastStateError("invalid or expired confirmation token")
+        if blast.channel == BlastChannel.SMS and not self._settings.sms_enabled:
+            raise BlastStateError("SMS blasts are disabled in this deployment")
         if blast.channel == BlastChannel.SMS and not opt_in_attested:
             raise BlastStateError(
                 "SMS blasts require explicit opt-in attestation before sending"

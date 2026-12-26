@@ -35,6 +35,7 @@ def make_env(tmp_path: Path):
         secret_key="test-secret",
         base_url="https://herald.test",
         default_cps=1000.0,
+        sms_enabled=True,
     )
     engine = create_database_engine(settings)
     from herald.db.models import Base

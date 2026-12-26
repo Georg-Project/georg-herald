@@ -217,7 +217,7 @@ def create_app(
         async def run_startup_reconcile() -> None:
             try:
                 with session_factory() as session:
-                    if plivo_sms_configured(session):
+                    if app_settings.sms_enabled and plivo_sms_configured(session):
                         await reconcile_dnd_blocked_sms(session, app_settings, resolve_telephony())
                         session.commit()
             except Exception as exc:

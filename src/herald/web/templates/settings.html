@@ -81,6 +81,7 @@
     <button type="submit" name="action" value="verify_caller_id" class="secondary">Verify OTP</button>
   </div>
 </div>
+{% if sms_enabled %}
 <div class="card">
   <h2>SMS</h2>
   <label>SMS from number (E.164)</label>
@@ -101,6 +102,7 @@
     <button type="submit" name="action" value="check_10dlc" class="secondary">Check 10DLC Readiness</button>
   </div>
 </div>
+{% endif %}
 <div class="card">
   <h2>Realm integration</h2>
   <p><span class="badge neutral">Awaiting ACS Realm partner API credentials</span></p>
