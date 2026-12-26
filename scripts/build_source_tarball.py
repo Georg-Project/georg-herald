@@ -20,6 +20,7 @@ INCLUDED_ROOTS = (
     "alembic.ini",
     "Dockerfile",
     "docker-compose.yml",
+    ".dockerignore",
     ".env.example",
     "src",
     "deploy",

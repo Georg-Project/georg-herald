@@ -56,6 +56,7 @@ def test_builder_packages_repository_source(tmp_path: Path) -> None:
     names = tar_names(output)
     assert "LICENSE" in names
     assert "pyproject.toml" in names
+    assert ".dockerignore" in names
     assert "src/herald/web/app.py" in names
 
 
