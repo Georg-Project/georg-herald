@@ -35,6 +35,10 @@ class HeraldSettings(BaseSettings):
     recipient_retention_days: int = Field(default=14, ge=1)
     idle_sanity_timeout_minutes: int = Field(default=120, ge=1)
     sms_reconcile_lookback_days: int = Field(default=30, ge=1)
+    # Herald starts voice-only by default (owner-approved 2026-12-26). All SMS
+    # code, schema, and webhooks remain intact; setting HERALD_SMS_ENABLED=true
+    # restores full SMS functionality.
+    sms_enabled: bool = False
 
     mpc_restart_window_seconds: int = Field(default=20, ge=1)
     mpc_max_restarts: int = Field(default=3, ge=0)

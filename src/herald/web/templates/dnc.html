@@ -16,7 +16,7 @@
         <select name="channel">
           <option value="all">All</option>
           <option value="voice">Voice</option>
-          <option value="sms">SMS</option>
+          {% if sms_enabled %}<option value="sms">SMS</option>{% endif %}
         </select>
         <label>Reason (optional)</label>
         <input type="text" name="reason">

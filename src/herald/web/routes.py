@@ -179,6 +179,7 @@ def create_ui_router(
             "csrf_token": csrf_token_for(token, settings.secret_key),
             "suspended_banner": ent.status.value == "suspended",
             "can_write": ent.can_send_blasts,
+            "sms_enabled": settings.sms_enabled,
         }
         base.update(extra)
         return base
@@ -743,6 +744,8 @@ def create_ui_router(
                 return resp
 
             if action == "check_10dlc":
+                if not settings.sms_enabled:
+                    return Response(status_code=403, content="SMS is disabled in this deployment")
                 from_number = decrypt_or_none(church.sms_from_number) or (
                     normalize_phone(sms_from_number) if sms_from_number else None
                 )
@@ -790,7 +793,12 @@ def create_ui_router(
                 church.default_caller_id = box.encrypt(caller)
                 if church.caller_id_attestation == CallerIdAttestation.UNKNOWN:
                     church.caller_id_attestation = CallerIdAttestation.PLIVO_DID
-            sms_from = normalize_phone(sms_from_number) if sms_from_number.strip() else None
+            # SMS configuration cannot be mutated while SMS is disabled.
+            sms_from = (
+                normalize_phone(sms_from_number)
+                if sms_from_number.strip() and settings.sms_enabled
+                else None
+            )
             if sms_from:
                 church.sms_from_number = box.encrypt(sms_from)
                 if church.sms_10dlc_status == Sms10DlcStatus.UNCONFIGURED:
@@ -1007,6 +1015,8 @@ def create_ui_router(
         title = str(form.get("title") or "").strip()
         channel_raw = str(form.get("channel") or "voice")
         channel = BlastChannel.VOICE if channel_raw == "voice" else BlastChannel.SMS
+        if channel == BlastChannel.SMS and not settings.sms_enabled:
+            return Response(status_code=403, content="SMS blasts are disabled in this deployment")
         recipient_method = str(form.get("recipient_method") or "paste")
 
         candidates: list[RecipientCandidate] = []
@@ -1114,6 +1124,10 @@ def create_ui_router(
             blast = session.get(Blast, blast_id)
             if blast is None:
                 return Response(status_code=404)
+            if blast.channel == BlastChannel.SMS and not settings.sms_enabled:
+                return Response(
+                    status_code=403, content="SMS blasts are disabled in this deployment"
+                )
             try:
                 preview = orchestrator.prepare_confirmation(session, blast_id)
             except BlastStateError as exc:
@@ -1184,6 +1198,13 @@ def create_ui_router(
             return Response(status_code=403, content="entitlement suspended: read-only mode")
 
         with session_factory() as session:
+            blast = session.get(Blast, blast_id)
+            if blast is None:
+                return Response(status_code=404)
+            if blast.channel == BlastChannel.SMS and not settings.sms_enabled:
+                return Response(
+                    status_code=403, content="SMS blasts are disabled in this deployment"
+                )
             try:
                 await orchestrator.confirm_and_start(
                     session,
@@ -1315,6 +1336,8 @@ def create_ui_router(
             dnc_channel = DncChannel(channel)
         except ValueError:
             dnc_channel = DncChannel.ALL
+        if dnc_channel == DncChannel.SMS and not settings.sms_enabled:
+            return Response(status_code=403, content="SMS is disabled in this deployment")
         with session_factory() as session:
             try:
                 dnc_service.add_opt_out(

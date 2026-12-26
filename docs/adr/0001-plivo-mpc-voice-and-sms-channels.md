@@ -6,6 +6,8 @@ Accepted — 2026-12-19
 
 **Provenance:** `owner-approved` — Project owner (Xan), 2026-12-19. Durable sources: V1 product brief & PRs #1, #3, #9 (`Georg-Project/georg-herald`).
 
+**Amendment (owner-approved — Xan, 2026-12-26):** Herald starts voice-only by default via `HERALD_SMS_ENABLED=false`. No SMS code, schema, or webhook is removed; the full SMS implementation below is retained intact and becomes active when a deployment opts in with `HERALD_SMS_ENABLED=true`.
+
 ## Context
 
 Churches need reliable voice broadcast delivery to both live answers and voicemail. Native answering-machine detection generally waits for enough audio to classify the far end, which creates an awkward delay for live humans and may incur an add-on charge. Plivo US outbound voice is approximately $0.0115/min before carrier or feature-specific charges, so an additional AMD fee materially affects cost-sensitive church broadcasts.

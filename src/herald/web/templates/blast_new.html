@@ -10,10 +10,15 @@
   <label>Title</label>
   <input type="text" name="title" required>
   <label>Channel</label>
+  {% if sms_enabled %}
   <select name="channel" id="channel-select">
     <option value="voice">Voice</option>
     <option value="sms">SMS</option>
   </select>
+  {% else %}
+  <input type="hidden" name="channel" value="voice">
+  <p>Voice</p>
+  {% endif %}
   <div id="voice-fields">
     <label>Audio asset</label>
     <select name="audio_asset_id">
@@ -21,6 +26,7 @@
     </select>
     {% if not assets %}<p class="muted">No audio assets — <a href="/audio">upload or record one first</a>.</p>{% endif %}
   </div>
+  {% if sms_enabled %}
   <div id="sms-fields" style="display:none;">
     <label>Message body</label>
     <textarea name="sms_body" id="sms-body"></textarea>
@@ -30,6 +36,7 @@
     <p><span class="badge warn">A2P 10DLC {{ ten_dlc_status }}</span> <span class="muted">SMS delivery may be blocked or filtered until 10DLC registration is verified.</span></p>
     {% endif %}
   </div>
+  {% endif %}
 </div>
 <div class="card">
   <h2>Recipients</h2>
@@ -63,10 +70,9 @@
   function toggleChannel() {
     const isSms = channel.value === 'sms';
     voice.style.display = isSms ? 'none' : 'block';
-    sms.style.display = isSms ? 'block' : 'none';
+    if (sms) sms.style.display = isSms ? 'block' : 'none';
   }
-  channel.addEventListener('change', toggleChannel);
-  toggleChannel();
+  if (channel) { channel.addEventListener('change', toggleChannel); toggleChannel(); }
 
   const method = document.getElementById('recipient-method');
   const paste = document.getElementById('paste-fields');
@@ -102,7 +108,7 @@
     const cost = (segments * 0.0117).toFixed(4);
     counter.textContent = 'Segments: ' + segments + ' (' + enc + ') — estimated cost per recipient: $' + cost;
   }
-  if (body) { body.addEventListener('input', analyze); analyze(); }
+  if (body && counter) { body.addEventListener('input', analyze); analyze(); }
 })();
 </script>
 {% endblock %}

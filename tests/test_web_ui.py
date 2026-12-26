@@ -71,6 +71,7 @@ def env(tmp_path: Path):
         secret_key=SECRET,
         base_url="http://herald.test",
         default_cps=1000.0,
+        sms_enabled=True,
     )
     telephony = TrackingTelephony()
     app = create_app(
@@ -694,6 +695,7 @@ def suspended_env(tmp_path: Path):
         secret_key=SECRET,
         base_url="http://herald.test",
         default_cps=1000.0,
+        sms_enabled=True,
     )
     telephony = TrackingTelephony()
     app = create_app(

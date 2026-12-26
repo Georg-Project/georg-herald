@@ -48,6 +48,7 @@ def env(tmp_path: Path):
         secret_key=SECRET,
         base_url="http://herald.test",
         default_cps=1000.0,
+        sms_enabled=True,
     )
     telephony = MockTelephonyProvider()
     app = create_app(
