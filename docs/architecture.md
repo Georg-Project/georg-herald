@@ -79,6 +79,12 @@ Plivo webhooks must be HTTPS. Every webhook is authenticated with Plivo `X-Plivo
 
 The standard V1 deployment is one container serving HTTP internally, SQLite on a persistent local volume, and a reverse proxy such as Caddy or a Cloudflare Tunnel terminating public HTTPS. The same process serves the UI, provider webhooks, and signed audio URLs. Background sending can start in-process for V1, but execution state must be persisted before dispatch so restarts can resume or safely mark incomplete work.
 
+## AGPL Corresponding Source distribution
+
+Herald is licensed `AGPL-3.0-only`. To satisfy the AGPL-3.0 §13 Corresponding Source offer for network users, the Docker image build creates a deterministic gzip tarball at `/app/source.tar.gz` with `scripts/build_source_tarball.py`. The unauthenticated `GET /source.tar.gz` route serves that artifact as `application/gzip` with a versioned attachment filename, and every page footer links to it as **Source Code**. `HERALD_SOURCE_TARBALL_PATH` overrides the artifact location (default `/app/source.tar.gz`). Outside Docker, local development normally has no artifact and the route returns `404` unless one is built locally with `python scripts/build_source_tarball.py --source-dir . --output source.tar.gz` and referenced by that setting.
+
+The builder includes the durable repository source needed to rebuild and operate Herald while excluding version-control metadata, runtime databases and data directories, bytecode and caches, key material, and environment files. `.env.example` and `deploy/.env.prod.example` remain included because they contain placeholders only.
+
 ## Failure principles
 
 - Configuration is fail-closed for Platform entitlement and webhook validation.

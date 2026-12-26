@@ -13,6 +13,7 @@ class HeraldSettings(BaseSettings):
 
     database_url: str = "sqlite:///./data/herald.db"
     data_dir: Path = Path("./data")
+    source_tarball_path: Path = Path("/app/source.tar.gz")
     base_url: str = "http://localhost:8000"
     secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     @model_validator(mode="after")

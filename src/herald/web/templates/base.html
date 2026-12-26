@@ -58,6 +58,9 @@ li.done .step-check { border-color:#1c6b2a; background:#e2f4e5; }
 .webhook-url { flex:1; font-size:.8rem; padding:.3rem .45rem; }
 .copy-btn { padding:.3rem .7rem; font-size:.8rem; white-space:nowrap; }
 button.linklike { background:none; border:none; color:var(--accent); text-decoration:underline; padding:0; font-size:.85rem; cursor:pointer; }
+footer.site-footer { max-width:960px; margin:0 auto; padding:0 1rem 1.5rem; text-align:center; }
+footer.site-footer a { color:var(--accent); text-decoration:none; }
+footer.site-footer a:hover { text-decoration:underline; }
 </style>
 </head>
 <body>
@@ -82,5 +85,6 @@ button.linklike { background:none; border:none; color:var(--accent); text-decora
 {% if flash %}<div class="flash">{{ flash }}</div>{% endif %}
 {% block content %}{% endblock %}
 </main>
+<footer class="site-footer muted">Georg Herald · AGPL-3.0-only · <a href="/source.tar.gz">Source Code</a></footer>
 </body>
 </html>

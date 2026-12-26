@@ -8,6 +8,7 @@
    - `HERALD_BASE_URL`: the public HTTPS URL Plivo can reach, for example `https://herald.example.org`.
    - optionally `HERALD_DATABASE_URL` and `HERALD_DATA_DIR` if not using defaults.
    - optionally `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` (default 120) and `HERALD_SMS_RECONCILE_LOOKBACK_DAYS` (default 30).
+   - optionally `HERALD_SOURCE_TARBALL_PATH` (default `/app/source.tar.gz`) if the AGPL source artifact is stored elsewhere.
 3. Start the service:
 
 ```bash
@@ -16,6 +17,19 @@ docker compose exec herald alembic upgrade head
 ```
 
 SQLite and uploaded media are persisted in `./data` through the `./data:/app/data` volume.
+
+## AGPL source tarball
+
+The Docker build embeds the AGPL-3.0 §13 Corresponding Source artifact at `/app/source.tar.gz`. Herald serves it without authentication at `GET /source.tar.gz` as `application/gzip` with a versioned attachment filename; the footer on every page links to it as **Source Code**. Keep this route publicly reachable through the reverse proxy.
+
+The tarball builder deliberately excludes `.git`, runtime `data/` and database files, environment files containing local configuration, key material, virtual environments, and tool caches. Placeholder-only `.env.example` and `deploy/.env.prod.example` are included.
+
+Outside Docker or in local development, `/source.tar.gz` returns `404` unless you build and configure an artifact explicitly:
+
+```bash
+python scripts/build_source_tarball.py --source-dir . --output source.tar.gz
+HERALD_SOURCE_TARBALL_PATH=./source.tar.gz uvicorn herald.web.app:create_app --factory
+```
 
 ## HTTPS webhooks
 

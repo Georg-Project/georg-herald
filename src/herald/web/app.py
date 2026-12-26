@@ -12,8 +12,8 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -278,6 +278,20 @@ def create_app(
             "in_flight_recipients": readiness.in_flight_recipients,
             "wedged_blasts": readiness.wedged_blasts,
         }
+
+    @app.get("/source.tar.gz")
+    def source_tarball() -> FileResponse:
+        tarball = app_settings.source_tarball_path
+        if not tarball.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="Source tarball is not available in this environment",
+            )
+        return FileResponse(
+            tarball,
+            media_type="application/gzip",
+            filename=f"georg-herald-{__version__}-source.tar.gz",
+        )
 
     webhooks_router = create_webhooks_router(
         session_factory=session_factory,
