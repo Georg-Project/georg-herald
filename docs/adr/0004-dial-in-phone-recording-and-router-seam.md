@@ -45,7 +45,7 @@ Router v1 API contract (implemented Herald-side only; the router itself is a pri
 
 Herald's `/enter` webhook verifies, in order:
 
-- `entry_token`: HMAC-signed, session-bound, time-limited (15 minutes) token minted at session creation. Herald verifies it statelessly.
+- `entry_token`: HMAC-signed, session-bound token minted at session creation with the same TTL as the PIN (`HERALD_DIALIN_PIN_TTL_MINUTES`), so it can never expire before the PIN it accompanies. Herald verifies it statelessly.
 - `router_sig = HMAC-SHA256(router_secret, "{session_id}:{call_uuid}:{ts}")` with `|now - ts| <= 60` seconds.
 - The session is `PENDING` and unexpired; the first valid entry binds `call_uuid`. Any replay of the same entry or a second `CallUUID` is rejected with `403` because the session is no longer `PENDING`.
 - Subsequent turns use the same `CallUUID`-bound `step_token` as standalone mode. Because the shared DID belongs to the operator's Plivo account (not the church's), `X-Plivo-Signature-V3` cannot be verified with the church's BYO token in this mode; the step-token chain is the integrity boundary.

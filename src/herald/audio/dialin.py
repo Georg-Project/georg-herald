@@ -369,7 +369,11 @@ class DialInRecordingService:
             # target URL carries the entry token the /enter webhook requires; the
             # router appends its own ts/router_sig redirect parameters.
             if self._router is not None:
-                entry_token = sign_entry_token(row_id, self._settings.secret_key)
+                entry_token = sign_entry_token(
+                    row_id,
+                    self._settings.secret_key,
+                    expires_at=int(time.time()) + int(ttl.total_seconds()),
+                )
                 target_url = (
                     f"{self._settings.base_url}/webhooks/plivo/voice/record/enter"
                     f"?{urlencode({'session_id': row_id, 'entry_token': entry_token})}"
