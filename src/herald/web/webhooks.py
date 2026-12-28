@@ -8,6 +8,7 @@ owning construction. No raw phone numbers are ever logged here.
 from __future__ import annotations
 
 import contextlib
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -16,12 +17,22 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, sessionmaker
 
+from herald.audio.dialin import (
+    DialInError,
+    DialInRecordingService,
+    InvalidRecordingUrlError,
+    InvalidTokenError,
+    hash_dialin_pin,
+    verify_pending_media_token,
+)
 from herald.audio.service import build_signed_media_url
 from herald.config import HeraldSettings
 from herald.db.models import (
     AudioAsset,
     Blast,
     BlastRecipient,
+    DialInRecordingSession,
+    DialInSessionStatus,
     DncChannel,
     DncSource,
     RecipientStatus,
@@ -50,6 +61,7 @@ def create_webhooks_router(
     dnc_service: DncService,
     plivo_auth_token: str = "",
     auth_token_getter: Callable[[], str] | None = None,
+    dialin_service: DialInRecordingService | None = None,
 ) -> APIRouter:
     router = APIRouter()
     box = SecretBox(settings.secret_key)
@@ -306,5 +318,327 @@ def create_webhooks_router(
                 dnc_service.remove_opt_out(session, from_number, DncChannel.SMS)
                 session.commit()
         return Response(status_code=200)
+
+    # -- dial-in phone recording IVR (DEC-005 v3 / ADR 0004) -----------------
+
+    if dialin_service is not None:
+        dialin = dialin_service
+        # Failed PIN attempts tracked per CallUUID, never persisted.
+        pin_failures: dict[str, int] = {}
+        router_mode = bool(settings.dialin_router_url and settings.dialin_router_secret)
+
+        def xml_response(root: ET.Element) -> Response:
+            body = ET.tostring(root, encoding="unicode", xml_declaration=False)
+            return Response(content=body, media_type="application/xml")
+
+        def make_response_root() -> ET.Element:
+            return ET.Element("Response")
+
+        def speak(parent: ET.Element, text: str) -> None:
+            el = ET.SubElement(parent, "Speak")
+            el.text = text
+
+        def hangup_xml(text: str) -> Response:
+            root = make_response_root()
+            speak(root, text)
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        def record_xml(action_url: str) -> Response:
+            root = make_response_root()
+            speak(root, "Record your message after the beep. Press pound when finished.")
+            ET.SubElement(
+                root,
+                "Record",
+                {
+                    "action": action_url,
+                    "method": "POST",
+                    "maxLength": "300",
+                    "finishOnKey": "#",
+                    "playBeep": "true",
+                },
+            )
+            return xml_response(root)
+
+        def verify_standalone_signature(
+            request: Request, body: bytes, params: dict[str, str]
+        ) -> bool:
+            signature = request.headers.get("x-plivo-signature-v3")
+            return verify(request, body, signature, params)
+
+        def action_url(path: str, params: dict[str, str]) -> str:
+            from urllib.parse import urlencode
+
+            return f"{settings.base_url}{path}?{urlencode(params)}"
+
+        async def parse_form(request: Request) -> tuple[bytes, dict[str, str]]:
+            body = await request.body()
+            form = await request.form()
+            return body, {str(k): str(v) for k, v in form.items()}
+
+        def load_session(session: Session, session_id: str) -> DialInRecordingSession | None:
+            return session.get(DialInRecordingSession, session_id)
+
+        def step_params(row: DialInRecordingSession) -> dict[str, str]:
+            return {"session_id": row.id, "step_token": dialin.step_token_for(row)}
+
+        def validate_step(
+            row: DialInRecordingSession | None,
+            session_id: str,
+            step_token: str,
+            call_uuid: str,
+        ) -> bool:
+            if row is None or row.id != session_id:
+                return False
+            if row.status != DialInSessionStatus.RECORDING or row.call_uuid != call_uuid:
+                return False
+            return dialin.verify_step(row, call_uuid, step_token)
+
+        @router.get("/media/pending/{session_id}")
+        def get_pending_media(session_id: str, token: str = "") -> Response:
+            if not verify_pending_media_token(session_id, token, settings.secret_key):
+                return Response(status_code=403)
+            with session_factory() as session:
+                row = session.get(DialInRecordingSession, session_id)
+                if row is None or not row.pending_audio_path:
+                    return Response(status_code=404)
+                path = Path(row.pending_audio_path)
+                if not path.exists():
+                    return Response(status_code=404)
+                return FileResponse(path, media_type="audio/mpeg")
+
+        @router.post("/webhooks/plivo/voice/record/answer")
+        async def dialin_answer(request: Request) -> Response:
+            """Standalone BYO DID entry point."""
+            if router_mode:
+                return Response(status_code=404)
+            body, params = await parse_form(request)
+            if not verify_standalone_signature(request, body, params):
+                return Response(status_code=403)
+            root = make_response_root()
+            get_digits = ET.SubElement(
+                root,
+                "GetDigits",
+                {
+                    "action": f"{settings.base_url}/webhooks/plivo/voice/record/verify-pin",
+                    "method": "POST",
+                    "numDigits": "6",
+                    "timeout": "15",
+                    "retries": "1",
+                },
+            )
+            speak(get_digits, "Welcome. Please enter your six digit recording code.")
+            speak(root, "We did not receive your code. Goodbye.")
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        @router.post("/webhooks/plivo/voice/record/verify-pin")
+        async def dialin_verify_pin(request: Request) -> Response:
+            if router_mode:
+                return Response(status_code=404)
+            body, params = await parse_form(request)
+            if not verify_standalone_signature(request, body, params):
+                return Response(status_code=403)
+            digits = str(params.get("Digits") or "")
+            call_uuid = str(params.get("CallUUID") or "")
+            if not call_uuid:
+                return Response(status_code=403)
+            attempts = pin_failures.get(call_uuid, 0)
+            if attempts >= 3:
+                return hangup_xml("Too many invalid attempts. Goodbye.")
+            pin_hash = hash_dialin_pin(digits, settings.secret_key)
+            with session_factory() as session:
+                row = dialin.find_by_pin_hash(session, pin_hash)
+                if row is not None and dialin.verify_standalone_pin(row, digits, call_uuid):
+                    session.commit()
+                    pin_failures.pop(call_uuid, None)
+                    return record_xml(
+                        action_url(
+                            "/webhooks/plivo/voice/record/captured", step_params(row)
+                        )
+                    )
+                pin_failures[call_uuid] = attempts + 1
+                if pin_failures[call_uuid] >= 3:
+                    return hangup_xml("Too many invalid attempts. Goodbye.")
+            root = make_response_root()
+            get_digits = ET.SubElement(
+                root,
+                "GetDigits",
+                {
+                    "action": f"{settings.base_url}/webhooks/plivo/voice/record/verify-pin",
+                    "method": "POST",
+                    "numDigits": "6",
+                    "timeout": "15",
+                    "retries": "1",
+                },
+            )
+            speak(get_digits, "Invalid or expired code. Please try again.")
+            speak(root, "We did not receive your code. Goodbye.")
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        @router.post("/webhooks/plivo/voice/record/enter")
+        async def dialin_enter(
+            request: Request,
+            session_id: str = "",
+            entry_token: str = "",
+            ts: int = 0,
+            router_sig: str = "",
+        ) -> Response:
+            """Shared-router entry point: verifies entry token, router signature
+            freshness, and binds the first CallUUID (anti-replay)."""
+            if not router_mode:
+                return Response(status_code=404)
+            body, params = await parse_form(request)
+            del body
+            call_uuid = str(params.get("CallUUID") or "")
+            if not session_id or not entry_token or not call_uuid or not ts or not router_sig:
+                return Response(status_code=403)
+            with session_factory() as session:
+                row = load_session(session, session_id)
+                try:
+                    dialin.enter_via_router(
+                        row, session_id, entry_token, call_uuid, ts, router_sig
+                    )
+                except InvalidTokenError:
+                    return Response(status_code=403)
+                session.commit()
+                assert row is not None
+                return record_xml(
+                    action_url("/webhooks/plivo/voice/record/captured", step_params(row))
+                )
+
+        @router.post("/webhooks/plivo/voice/record/captured")
+        async def dialin_captured(
+            request: Request, session_id: str = "", step_token: str = ""
+        ) -> Response:
+            body, params = await parse_form(request)
+            if not router_mode and not verify_standalone_signature(request, body, params):
+                return Response(status_code=403)
+            call_uuid = str(params.get("CallUUID") or "")
+            record_url = str(params.get("RecordUrl") or "")
+            if not session_id or not step_token or not call_uuid:
+                return Response(status_code=403)
+            with session_factory() as session:
+                row = load_session(session, session_id)
+                if not validate_step(row, session_id, step_token, call_uuid):
+                    return Response(status_code=403)
+                assert row is not None
+                try:
+                    await dialin.capture_recording(session, row, session_id, call_uuid, record_url)
+                except InvalidRecordingUrlError:
+                    return Response(status_code=403)
+                except (DialInError, InvalidTokenError):
+                    return Response(status_code=422)
+                session.commit()
+                preview_url = dialin.pending_preview_url(row.id)
+                menu_url = action_url(
+                    "/webhooks/plivo/voice/record/menu", step_params(row)
+                )
+            root = make_response_root()
+            get_digits = ET.SubElement(
+                root,
+                "GetDigits",
+                {
+                    "action": menu_url,
+                    "method": "POST",
+                    "numDigits": "1",
+                    "timeout": "20",
+                    "retries": "1",
+                },
+            )
+            play = ET.SubElement(get_digits, "Play")
+            play.text = preview_url
+            speak(
+                get_digits,
+                "Press 1 to listen again. Press 2 to re-record. Press 3 to save.",
+            )
+            speak(root, "We did not receive your selection. Goodbye.")
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        @router.post("/webhooks/plivo/voice/record/menu")
+        async def dialin_menu(
+            request: Request, session_id: str = "", step_token: str = ""
+        ) -> Response:
+            body, params = await parse_form(request)
+            if not router_mode and not verify_standalone_signature(request, body, params):
+                return Response(status_code=403)
+            call_uuid = str(params.get("CallUUID") or "")
+            digit = str(params.get("Digits") or "")
+            if not session_id or not step_token or not call_uuid:
+                return Response(status_code=403)
+            with session_factory() as session:
+                row = load_session(session, session_id)
+                if not validate_step(row, session_id, step_token, call_uuid):
+                    return Response(status_code=403)
+                assert row is not None
+                menu_url = action_url(
+                    "/webhooks/plivo/voice/record/menu", step_params(row)
+                )
+                captured_url = action_url(
+                    "/webhooks/plivo/voice/record/captured", step_params(row)
+                )
+                preview_url = dialin.pending_preview_url(row.id)
+                if digit == "1":
+                    # Replay: rebuild the same GetDigits menu with a fresh preview token.
+                    session.commit()
+                    root = make_response_root()
+                    get_digits = ET.SubElement(
+                        root,
+                        "GetDigits",
+                        {
+                            "action": menu_url,
+                            "method": "POST",
+                            "numDigits": "1",
+                            "timeout": "20",
+                            "retries": "1",
+                        },
+                    )
+                    play = ET.SubElement(get_digits, "Play")
+                    play.text = preview_url
+                    speak(
+                        get_digits,
+                        "Press 1 to listen again. Press 2 to re-record. Press 3 to save.",
+                    )
+                    speak(root, "We did not receive your selection. Goodbye.")
+                    ET.SubElement(root, "Hangup")
+                    return xml_response(root)
+                if digit == "2":
+                    dialin.discard_preview(row, session_id)
+                    session.commit()
+                    return record_xml(captured_url)
+                if digit == "3":
+                    try:
+                        await dialin.save_recording(session, row, session_id, call_uuid)
+                    except DialInError:
+                        return Response(status_code=422)
+                    session.commit()
+                    return hangup_xml(
+                        "Your recording has been saved. Thank you. Goodbye."
+                    )
+            # Invalid digit: re-prompt once.
+            root = make_response_root()
+            get_digits = ET.SubElement(
+                root,
+                "GetDigits",
+                {
+                    "action": menu_url,
+                    "method": "POST",
+                    "numDigits": "1",
+                    "timeout": "20",
+                    "retries": "1",
+                },
+            )
+            speak(
+                get_digits,
+                (
+                    "Invalid selection. Press 1 to listen again. "
+                    "Press 2 to re-record. Press 3 to save."
+                ),
+            )
+            speak(root, "We did not receive your selection. Goodbye.")
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
 
     return router

@@ -65,6 +65,19 @@ Choose one path:
 
 Store credentials only through the application settings UI; they are encrypted at rest. Never place live Plivo credentials in git or documentation.
 
+### Dial-in phone recording (optional)
+
+To let administrators record blast audio by phone:
+
+1. Rent or choose a Plivo DID in the church's own Plivo account.
+2. Set `HERALD_DIALIN_NUMBER` to that number (E.164 or display format — it is only ever shown in the UI).
+3. In the Plivo console, point the DID's **answer URL** at `{HERALD_BASE_URL}/webhooks/plivo/voice/record/answer` with method `POST`.
+4. Restart Herald. The "Record by phone" card appears in the Audio Library; leaving `HERALD_DIALIN_NUMBER` unset keeps it hidden.
+
+Each session PIN is a one-time 6-digit code valid for `HERALD_DIALIN_PIN_TTL_MINUTES` (default 15, maximum 60). Recordings are limited to 300 seconds and normalized exactly like uploads.
+
+For Georg-hosted instances using the shared dial-in number, the operator instead sets `HERALD_DIALIN_ROUTER_URL` and `HERALD_DIALIN_ROUTER_SECRET` (provisioned per-deployment by the operator); the church does not need its own DID for this feature in that mode. Self-hosters never need these variables.
+
 ### US SMS A2P 10DLC checklist
 
 Before production US SMS sending:
