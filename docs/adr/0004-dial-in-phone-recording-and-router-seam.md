@@ -73,6 +73,6 @@ Herald's `/enter` webhook verifies, in order:
 
 - Self-hosters get the full feature with one Plivo DID and one environment variable; no Georg services are required.
 - The hosted shared router can be built, operated, and rotated independently; Herald only depends on the v1 contract above.
-- PINs, entry tokens, step tokens, and pending-preview URLs are all HMAC-bound to `HERALD_SECRET_KEY`; rotating that key invalidates in-flight sessions (acceptable: sessions are 15 minutes maximum).
+- PINs, entry tokens, step tokens, and pending-preview URLs are all HMAC-bound to `HERALD_SECRET_KEY`; rotating that key invalidates in-flight sessions (acceptable: sessions are at most 60 minutes, 15 by default).
 - Pending recordings are short-lived files under `data/audio/pending/`; the hourly purge loop expires stale sessions and deletes leftovers, so abandoned recordings cannot accumulate.
 - Nothing in this feature stores or logs raw phone numbers; the IVR never needs the caller's number.
