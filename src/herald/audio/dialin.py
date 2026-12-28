@@ -347,6 +347,8 @@ class DialInRecordingService:
         The plaintext PIN is returned for the one-time UI flash only and never
         persisted. Retries up to MAX_PIN_RETRIES on local or router collision.
         """
+        from urllib.parse import urlencode
+
         ttl = timedelta(minutes=self._settings.dialin_pin_ttl_minutes)
         for _ in range(MAX_PIN_RETRIES):
             pin = generate_pin()
@@ -361,8 +363,28 @@ class DialInRecordingService:
             ).scalars().first()
             if existing is not None and existing.expires_at and self._is_active(existing):
                 continue
+            row_id = new_id()
+            # Router registration happens before any database write so the SQLite
+            # write lock is never held across the network await. The registered
+            # target URL carries the entry token the /enter webhook requires; the
+            # router appends its own ts/router_sig redirect parameters.
+            if self._router is not None:
+                entry_token = sign_entry_token(row_id, self._settings.secret_key)
+                target_url = (
+                    f"{self._settings.base_url}/webhooks/plivo/voice/record/enter"
+                    f"?{urlencode({'session_id': row_id, 'entry_token': entry_token})}"
+                )
+                try:
+                    await self._router.register(
+                        session_id=row_id,
+                        pin=pin,
+                        target_url=target_url,
+                        ttl_seconds=int(ttl.total_seconds()),
+                    )
+                except PinCollisionError:
+                    continue
             row = DialInRecordingSession(
-                id=new_id(),
+                id=row_id,
                 pin_hash=pin_hash,
                 title=title,
                 created_by_id=created_by_id,
@@ -371,21 +393,6 @@ class DialInRecordingService:
             )
             session.add(row)
             session.flush()
-            if self._router is not None:
-                target_url = (
-                    f"{self._settings.base_url}/webhooks/plivo/voice/record/enter"
-                )
-                try:
-                    await self._router.register(
-                        session_id=row.id,
-                        pin=pin,
-                        target_url=target_url,
-                        ttl_seconds=int(ttl.total_seconds()),
-                    )
-                except PinCollisionError:
-                    session.delete(row)
-                    session.flush()
-                    continue
             return row, pin
         raise PinCollisionError("could not allocate a collision-free PIN")
 
@@ -397,8 +404,16 @@ class DialInRecordingService:
         return active and exp > utc_now()
 
     def find_by_pin_hash(self, session: Session, pin_hash: str) -> DialInRecordingSession | None:
+        # Only PENDING sessions can accept a PIN entry, and newest-first ordering
+        # ensures a reissued PIN resolves to the active session rather than an
+        # older inactive one that happens to share the hash.
         return session.execute(
-            select(DialInRecordingSession).where(DialInRecordingSession.pin_hash == pin_hash)
+            select(DialInRecordingSession)
+            .where(
+                DialInRecordingSession.pin_hash == pin_hash,
+                DialInRecordingSession.status == DialInSessionStatus.PENDING,
+            )
+            .order_by(DialInRecordingSession.created_at.desc())
         ).scalars().first()
 
     def verify_standalone_pin(
@@ -473,6 +488,12 @@ class DialInRecordingService:
             self._audio.transcode(staging, final)
         finally:
             await asyncio.to_thread(staging.unlink, missing_ok=True)
+        # The session may have been cancelled concurrently while the download
+        # and transcode were in flight; never attach audio to an inactive row.
+        db_session.refresh(row)
+        if row.status != DialInSessionStatus.RECORDING or row.call_uuid != call_uuid:
+            await asyncio.to_thread(final.unlink, missing_ok=True)
+            raise InvalidTokenError("session is no longer active")
         row.pending_audio_path = str(final)
         db_session.flush()
         return final
@@ -560,5 +581,22 @@ class DialInRecordingService:
                     Path(row.pending_audio_path).unlink(missing_ok=True)
                     row.pending_audio_path = None
                 purged += 1
+        # Cancelled rows never transition further, but a capture racing the
+        # cancellation may have left a pending file behind; clean it up here.
+        leftover = db_session.execute(
+            select(DialInRecordingSession).where(
+                DialInRecordingSession.status.in_(
+                    [
+                        DialInSessionStatus.CANCELLED,
+                        DialInSessionStatus.EXPIRED,
+                        DialInSessionStatus.SAVED,
+                    ]
+                ),
+                DialInRecordingSession.pending_audio_path.isnot(None),
+            )
+        ).scalars().all()
+        for row in leftover:
+            Path(row.pending_audio_path or "").unlink(missing_ok=True)
+            row.pending_audio_path = None
         db_session.flush()
         return purged

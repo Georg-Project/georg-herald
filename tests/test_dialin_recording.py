@@ -471,9 +471,11 @@ def test_router_mode_full_flow_with_collision_retry(tmp_path: Path) -> None:
     registered_pin = str(fake_router.registrations[0]["pin"])
     assert registered_pin == pin  # the plaintext PIN matches what the router got
     session_id = str(fake_router.registrations[0]["session_id"])
-    assert fake_router.registrations[0]["target_url"] == (
-        "http://herald.test/webhooks/plivo/voice/record/enter"
+    target_url = str(fake_router.registrations[0]["target_url"])
+    assert target_url.startswith(
+        "http://herald.test/webhooks/plivo/voice/record/enter?session_id="
     )
+    assert "entry_token=" in target_url
 
     # enter with valid tokens -> Record XML
     response = router_enter(client, session_id, "call-router-1")
@@ -661,3 +663,33 @@ def test_alembic_upgrade_includes_0007(tmp_path: Path) -> None:
     ):
         assert expected in columns
     conn.close()
+
+
+def test_find_by_pin_hash_prefers_active_pending_session(tmp_path: Path) -> None:
+    """A reissued PIN must resolve to the new active session, not an older
+    inactive row sharing the same hash (e.g. after cancel/save/expire)."""
+    import asyncio
+
+    from herald.audio.dialin import hash_dialin_pin
+
+    settings, app, client, factory = make_app(tmp_path)
+    login_admin(client)
+    pin = start_session(client)
+    with factory() as session:
+        row = session.execute(select(DialInRecordingSession)).scalar_one()
+        first_id = row.id
+        asyncio.run(app.state.dialin_service.cancel_session(session, row))
+        # older inactive row + newer pending row with the same pin hash
+        newer = DialInRecordingSession(
+            pin_hash=hash_dialin_pin(pin, SECRET),
+            status=DialInSessionStatus.PENDING,
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        session.add(newer)
+        session.commit()
+        found = app.state.dialin_service.find_by_pin_hash(
+            session, hash_dialin_pin(pin, SECRET)
+        )
+        assert found is not None
+        assert found.id != first_id
+        assert found.status == DialInSessionStatus.PENDING

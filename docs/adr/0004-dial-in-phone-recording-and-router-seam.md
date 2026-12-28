@@ -41,7 +41,7 @@ Router v1 API contract (implemented Herald-side only; the router itself is a pri
 
 - `POST /v1/register` — body `{session_id, pin, target_url, ttl_seconds}`, header `Authorization: Bearer <router_secret>`. Returns `409` when the PIN is already active, triggering client-side retry with a fresh PIN.
 - `DELETE /v1/sessions/{session_id}` — best-effort invalidation when a session is saved or cancelled. Audio save never fails because the router is transiently unreachable.
-- Redirect: the router answers the shared DID, collects the PIN with `<GetDigits>`, and `<Redirect>`s the call to the registered `target_url` (`{base_url}/webhooks/plivo/voice/record/enter`) with query params `session_id`, `entry_token`, `ts`, `router_sig`.
+- Redirect: the router answers the shared DID, collects the PIN with `<GetDigits>`, and `<Redirect>`s the call to the registered `target_url`. Herald registers `target_url` as `{base_url}/webhooks/plivo/voice/record/enter?session_id=...&entry_token=...` — the entry token therefore reaches the router opaquely inside the URL it stores for the session TTL — and the router appends its own `ts` and `router_sig` redirect parameters.
 
 Herald's `/enter` webhook verifies, in order:
 
