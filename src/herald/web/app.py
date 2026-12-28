@@ -289,6 +289,7 @@ def create_app(
             "active_blasts": readiness.active_blasts,
             "in_flight_recipients": readiness.in_flight_recipients,
             "wedged_blasts": readiness.wedged_blasts,
+            "active_dialin_sessions": readiness.active_dialin_sessions,
         }
 
     @app.get("/source.tar.gz")
