@@ -92,6 +92,14 @@ class RecipientStatus(enum.StrEnum):
     DNC_SKIPPED = "dnc_skipped"
 
 
+class DialInSessionStatus(enum.StrEnum):
+    PENDING = "pending"
+    RECORDING = "recording"
+    SAVED = "saved"
+    EXPIRED = "expired"
+    CANCELLED = "cancelled"
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -230,3 +238,29 @@ class BlastRecipient(Base):
     )
 
     blast: Mapped[Blast] = relationship(back_populates="recipients")
+
+
+class DialInRecordingSession(Base):
+    __tablename__ = "dialin_recording_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    pin_hash: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    status: Mapped[DialInSessionStatus] = mapped_column(
+        Enum(DialInSessionStatus, native_enum=False), default=DialInSessionStatus.PENDING
+    )
+    call_uuid: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    pending_audio_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    audio_asset_id: Mapped[str | None] = mapped_column(
+        ForeignKey("audio_assets.id"), nullable=True
+    )
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    created_by: Mapped[User | None] = relationship()
+    audio_asset: Mapped[AudioAsset | None] = relationship()

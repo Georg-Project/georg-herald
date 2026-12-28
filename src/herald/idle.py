@@ -8,7 +8,14 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from herald.db.models import Blast, BlastRecipient, BlastStatus, RecipientStatus
+from herald.db.models import (
+    Blast,
+    BlastRecipient,
+    BlastStatus,
+    DialInRecordingSession,
+    DialInSessionStatus,
+    RecipientStatus,
+)
 
 IN_FLIGHT_STATUSES = (
     RecipientStatus.QUEUED,
@@ -24,6 +31,7 @@ class IdleReadiness:
     active_blasts: int
     in_flight_recipients: int
     wedged_blasts: int
+    active_dialin_sessions: int = 0
 
     def as_dict(self) -> dict[str, int | bool]:
         return asdict(self)
@@ -75,9 +83,20 @@ def evaluate_idle_readiness(
             in_flight += int(count)
         elif blast.status == BlastStatus.RUNNING:
             wedged_blasts += 1
+    # Active dial-in recording sessions are live phone calls (or PINs a caller
+    # is about to use); sleeping the host mid-recording would drop the call.
+    # Sessions self-expire within the PIN TTL, so this can never wedge the host.
+    dialin_stmt = select(func.count(DialInRecordingSession.id)).where(
+        DialInRecordingSession.status.in_(
+            (DialInSessionStatus.PENDING, DialInSessionStatus.RECORDING)
+        ),
+        DialInRecordingSession.expires_at > current,
+    )
+    active_dialin = int(session.execute(dialin_stmt).scalar_one())
     return IdleReadiness(
-        idle_safe=active_blasts == 0,
+        idle_safe=active_blasts == 0 and active_dialin == 0,
         active_blasts=active_blasts,
         in_flight_recipients=in_flight,
         wedged_blasts=wedged_blasts,
+        active_dialin_sessions=active_dialin,
     )

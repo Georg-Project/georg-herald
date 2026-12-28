@@ -3,6 +3,7 @@
 {% block content %}
 <h1>Audio Library</h1>
 {% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+{% if flash %}<div class="banner ok">{{ flash }}</div>{% endif %}
 {% if can_write %}
 <div class="row">
 <div class="card">
@@ -29,6 +30,37 @@
     <div class="actions"><button type="submit" id="rec-upload" disabled>Upload recording</button></div>
   </form>
 </div>
+{% if dialin_number %}<div class="card">
+  <h2>Record by phone</h2>
+  <p class="muted">Call {{ dialin_number }} and enter the one-time code to record a message from any phone.</p>
+  <form method="post" action="/audio/dial-in/start">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Title</label><input type="text" name="title">
+    <div class="actions"><button type="submit">Start phone recording</button></div>
+  </form>
+  {% if dialin_sessions %}
+  <h3>Active dial-in sessions</h3>
+  <table>
+    <thead><tr><th>Title</th><th>Status</th><th>Expires</th><th></th></tr></thead>
+    <tbody>
+    {% for s in dialin_sessions %}
+      <tr>
+        <td>{{ s.title or "Phone recording" }}</td>
+        <td>{{ s.status.value }}</td>
+        <td>{{ s.expires_at.strftime('%H:%M UTC') }}</td>
+        <td>
+          <form method="post" action="/audio/dial-in/{{ s.id }}/cancel" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="secondary">Cancel</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endif %}
 </div>
 {% endif %}
 <div class="card">

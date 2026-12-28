@@ -12,12 +12,14 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from herald import __version__
+from herald.audio.dialin import DialInRecordingService, DialInRouterClient
 from herald.audio.service import AudioService, CommandRunner
 from herald.auth.entitlements import EntitlementClient
 from herald.auth.oidc_config import OIDCRuntimeConfig, resolve_oidc_config
@@ -165,6 +167,8 @@ def create_app(
     telephony_factory: Callable[[], TelephonyProvider] | None = None,
     audio_runner: CommandRunner | None = None,
     entitlement_client: EntitlementClient | None = None,
+    dialin_http_client: httpx.AsyncClient | None = None,
+    dialin_router_client: DialInRouterClient | None = None,
 ) -> FastAPI:
     app_settings = settings or HeraldSettings()
 
@@ -179,6 +183,12 @@ def create_app(
 
     orchestrator = BlastOrchestrator(app_settings)
     audio_service = AudioService(app_settings, runner=audio_runner)
+    dialin_service = DialInRecordingService(
+        app_settings,
+        audio_service,
+        router_client=dialin_router_client,
+        http_client=dialin_http_client,
+    )
     dnc_service = DncService(app_settings.secret_key)
     def runtime_oidc_config() -> OIDCRuntimeConfig:
         return resolve_oidc_config(app_settings, session_factory)
@@ -208,6 +218,7 @@ def create_app(
             try:
                 with session_factory() as session:
                     orchestrator.purge_expired_recipients(session)
+                    dialin_service.purge_expired_sessions(session)
                     session.commit()
             except Exception:
                 pass
@@ -255,6 +266,7 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.orchestrator = orchestrator
     app.state.audio_service = audio_service
+    app.state.dialin_service = dialin_service
     app.state.dnc_service = dnc_service
     app.state.entitlement_client = entitlements
 
@@ -277,6 +289,7 @@ def create_app(
             "active_blasts": readiness.active_blasts,
             "in_flight_recipients": readiness.in_flight_recipients,
             "wedged_blasts": readiness.wedged_blasts,
+            "active_dialin_sessions": readiness.active_dialin_sessions,
         }
 
     @app.get("/source.tar.gz")
@@ -300,6 +313,7 @@ def create_app(
         dnc_service=dnc_service,
         auth_token_getter=auth_token_getter if telephony_factory is None else None,
         plivo_auth_token="test-auth-token" if telephony_factory is not None else "",
+        dialin_service=dialin_service,
     )
     app.include_router(webhooks_router)
 
@@ -312,6 +326,7 @@ def create_app(
         dnc_service=dnc_service,
         entitlement_client=entitlements,
         oidc_state_store=oidc_state_store,
+        dialin_service=dialin_service,
     )
     app.include_router(ui_router)
 

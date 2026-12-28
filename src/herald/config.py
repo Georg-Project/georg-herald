@@ -43,6 +43,12 @@ class HeraldSettings(BaseSettings):
     mpc_restart_window_seconds: int = Field(default=20, ge=1)
     mpc_max_restarts: int = Field(default=3, ge=0)
 
+    # Dial-in phone recording (DEC-005 v3). Hidden/inert when dialin_number is unset.
+    dialin_number: str | None = None
+    dialin_router_url: str | None = None
+    dialin_router_secret: str | None = None
+    dialin_pin_ttl_minutes: int = Field(default=15, ge=1, le=60)
+
     oidc_provider: str | None = None
     oidc_issuer: str | None = None
     oidc_client_id: str | None = None

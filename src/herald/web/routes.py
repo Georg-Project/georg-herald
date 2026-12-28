@@ -23,6 +23,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from herald.audio.dialin import DialInRecordingService, PinCollisionError
 from herald.audio.service import AudioService, AudioValidationError, build_signed_media_url
 from herald.auth.entitlements import Entitlement, EntitlementClient
 from herald.auth.oidc_config import (
@@ -65,6 +66,8 @@ from herald.db.models import (
     BlastStatus,
     CallerIdAttestation,
     ChurchSettings,
+    DialInRecordingSession,
+    DialInSessionStatus,
     DncChannel,
     DncSource,
     RecipientStatus,
@@ -104,6 +107,7 @@ def create_ui_router(
     dnc_service: DncService,
     entitlement_client: EntitlementClient,
     oidc_state_store: StateStore | None = None,
+    dialin_service: DialInRecordingService | None = None,
 ) -> APIRouter:
     router = APIRouter()
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -843,23 +847,123 @@ def create_ui_router(
 
     # -- audio ---------------------------------------------------------------
 
-    @router.get("/audio", response_class=HTMLResponse)
-    def audio_page(request: Request) -> Response:
-        user = current_user(request)
-        if user is None:
-            return redirect("/login")
+    def render_audio_page(
+        request: Request,
+        user: User,
+        flash: str | None = None,
+        error: str | None = None,
+    ) -> Response:
         with session_factory() as session:
             assets = list(
                 session.execute(select(AudioAsset).order_by(AudioAsset.created_at.desc()))
                 .scalars().all()
             )
+            dialin_sessions: list[DialInRecordingSession] = []
+            if settings.dialin_number:
+                now = datetime.now(UTC)
+                dialin_sessions = list(
+                    session.execute(
+                        select(DialInRecordingSession).where(
+                            DialInRecordingSession.status.in_(
+                                [DialInSessionStatus.PENDING, DialInSessionStatus.RECORDING]
+                            )
+                        )
+                    ).scalars().all()
+                )
+                def active(s: DialInRecordingSession) -> bool:
+                    exp = s.expires_at
+                    if exp.tzinfo is None:
+                        exp = exp.replace(tzinfo=UTC)
+                    return exp > now
+
+                dialin_sessions = [s for s in dialin_sessions if active(s)]
             session.expunge_all()
         for asset in assets:
             asset.play_url = build_signed_media_url(asset.id, settings)  # type: ignore[attr-defined]
         return templates.TemplateResponse(
             request,
-            "audio.html", context(request, user, assets=assets, error=None, flash=None)
+            "audio.html",
+            context(
+                request,
+                user,
+                assets=assets,
+                error=error,
+                flash=flash,
+                dialin_number=settings.dialin_number,
+                dialin_sessions=dialin_sessions,
+            ),
         )
+
+    @router.get("/audio", response_class=HTMLResponse)
+    def audio_page(request: Request) -> Response:
+        user = current_user(request)
+        if user is None:
+            return redirect("/login")
+        return render_audio_page(request, user)
+
+    @router.post("/audio/dial-in/start")
+    async def dialin_start(
+        request: Request,
+        title: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            user = require_user(request)
+        except RedirectToLoginError:
+            return redirect("/login")
+        form = await request.form()
+        try:
+            verify_csrf_or_403(request, str(form.get("csrf_token") or ""))
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if user.role not in (UserRole.SENDER, UserRole.ADMIN):
+            return Response(status_code=403, content="insufficient role")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        if not settings.dialin_number or dialin_service is None:
+            return Response(status_code=403, content="dial-in recording is not configured")
+        try:
+            with session_factory() as session:
+                row, pin = await dialin_service.create_session(
+                    session, title=title or None, created_by_id=user.id
+                )
+                session.commit()
+        except PinCollisionError:
+            return Response(status_code=503, content="could not allocate a PIN; try again")
+        formatted_pin = f"{pin[:3]}-{pin[3:]}"
+        flash = (
+            f"Call {settings.dialin_number} and enter code {formatted_pin} "
+            f"(expires in {settings.dialin_pin_ttl_minutes} minutes)"
+        )
+        return render_audio_page(request, user, flash=flash)
+
+    @router.post("/audio/dial-in/{session_id}/cancel")
+    async def dialin_cancel(
+        request: Request,
+        session_id: str,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            user = require_user(request)
+        except RedirectToLoginError:
+            return redirect("/login")
+        if user.role not in (UserRole.SENDER, UserRole.ADMIN):
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        if dialin_service is None:
+            return Response(status_code=403, content="dial-in recording is not configured")
+        with session_factory() as session:
+            row = session.get(DialInRecordingSession, session_id)
+            if row is None:
+                return Response(status_code=404)
+            if row.status in (DialInSessionStatus.PENDING, DialInSessionStatus.RECORDING):
+                await dialin_service.cancel_session(session, row)
+                session.commit()
+        return redirect("/audio")
 
     async def _save_audio(
         request: Request,
