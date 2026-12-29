@@ -491,7 +491,7 @@ def test_shared_router_standing_flow_uses_additive_seam(tmp_path: Path) -> None:
     standing_token = parse_qs(target.query)["standing_token"][0]
     call_uuid = "standing-router-call"
     ts = int(time.time())
-    channel = "channel-1"
+    channel = str(registration["session_id"])
     sig = hmac.new(
         ROUTER_SECRET.encode(), f"{channel}:{call_uuid}:{ts}".encode(), hashlib.sha256
     ).hexdigest()
@@ -505,6 +505,18 @@ def test_shared_router_standing_flow_uses_additive_seam(tmp_path: Path) -> None:
         data={"CallUUID": call_uuid},
     )
     assert stale_response.status_code == 403
+
+    wrong_channel = "router-signed-wrong-channel"
+    wrong_sig = hmac.new(
+        ROUTER_SECRET.encode(), f"{wrong_channel}:{call_uuid}:{ts}".encode(), hashlib.sha256
+    ).hexdigest()
+    wrong_channel_response = client.post(
+        "/webhooks/plivo/voice/record/standing-enter"
+        f"?standing_token={standing_token}&channel_id={wrong_channel}&ts={ts}&router_sig={wrong_sig}",
+        data={"CallUUID": call_uuid},
+    )
+    assert wrong_channel_response.status_code == 403
+
     response = client.post(
         "/webhooks/plivo/voice/record/standing-enter"
         f"?standing_token={standing_token}&channel_id={channel}&ts={ts}&router_sig={sig}",

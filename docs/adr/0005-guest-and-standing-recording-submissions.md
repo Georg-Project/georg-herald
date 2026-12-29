@@ -46,7 +46,7 @@ The ADR 0004 router client is extended additively, without changing one-time ses
 - When `standing=True`, the registration payload includes `"standing": true` and `"ttl_seconds": None`; the target URL is Herald's `/webhooks/plivo/voice/record/standing-enter` with a stateless `standing_token` query parameter derived with the `standing-entry:` HMAC domain.
 - Rotate and disable issue best-effort `DELETE /v1/sessions/{session_id}` calls for standing registrations. Rotation deletes the old registration only after the replacement has registered successfully.
 
-The shared-router standing webhook requires `standing_token`, `channel_id`, `call_uuid`, `ts`, and `router_sig`. Herald verifies that `router_sig = HMAC-SHA256(router_secret, "{channel_id}:{call_uuid}:{ts}")` with no more than 60 seconds of clock skew, that the standing token matches the currently enabled church standing registration, and that standing phone entry remains enabled. It then spawns the same inbox-bound dial-in session used by the standalone fallback. Subsequent recording turns remain bound by the ADR 0004 `step_token` chain.
+The shared-router standing webhook requires `standing_token`, `channel_id`, `call_uuid`, `ts`, and `router_sig`. Herald verifies that `router_sig = HMAC-SHA256(router_secret, "{channel_id}:{call_uuid}:{ts}")` with no more than 60 seconds of clock skew, that both `channel_id` and the standing token match the currently enabled church standing registration, and that standing phone entry remains enabled. It then spawns the same inbox-bound dial-in session used by the standalone fallback. Subsequent recording turns remain bound by the ADR 0004 `step_token` chain.
 
 ### Guest page privacy and form validation
 

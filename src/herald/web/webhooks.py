@@ -622,6 +622,9 @@ def create_webhooks_router(
                     or not church.standing_phone_enabled
                     or not church.standing_phone_session_id
                     or not hmac.compare_digest(
+                        channel_id, church.standing_phone_session_id
+                    )
+                    or not hmac.compare_digest(
                         standing_token,
                         standing_entry_token(
                             church.standing_phone_session_id, settings.secret_key
