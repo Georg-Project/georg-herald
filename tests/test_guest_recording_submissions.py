@@ -695,6 +695,17 @@ def test_migration_0008_schema_and_config_bounds(tmp_path: Path) -> None:
     assert {"recording_requests", "recording_submissions"} <= tables
     conn.close()
 
+    command.downgrade(config, "0007_dialin_recording_sessions")
+    conn = sqlite3.connect(str(db_path))
+    version = conn.execute("select version_num from alembic_version").fetchone()[0]
+    assert version == "0007_dialin_recording_sessions"
+    tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+    assert "recording_requests" not in tables
+    assert "recording_submissions" not in tables
+    dialin_columns = {r[1] for r in conn.execute("PRAGMA table_info(dialin_recording_sessions)")}
+    assert "request_id" not in dialin_columns
+    conn.close()
+
     settings = HeraldSettings()
     assert settings.inbox_max_pending == 20
     assert settings.inbox_max_per_hour == 10

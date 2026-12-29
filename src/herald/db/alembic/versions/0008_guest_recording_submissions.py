@@ -141,9 +141,10 @@ def downgrade() -> None:
         "ix_recording_submissions_reference_code", table_name="recording_submissions"
     )
     op.drop_table("recording_submissions")
-    op.drop_column("dialin_recording_sessions", "submission_channel")
-    op.drop_column("dialin_recording_sessions", "request_id")
-    op.drop_column("dialin_recording_sessions", "is_inbox_submission")
+    with op.batch_alter_table("dialin_recording_sessions") as batch:
+        batch.drop_column("submission_channel")
+        batch.drop_column("request_id")
+        batch.drop_column("is_inbox_submission")
     op.drop_index("ix_recording_requests_token_hash", table_name="recording_requests")
     op.drop_table("recording_requests")
     op.drop_column("church_settings", "dropbox_token_hash")
