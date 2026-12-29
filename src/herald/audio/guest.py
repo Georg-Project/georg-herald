@@ -14,8 +14,10 @@ import shutil
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from herald.audio.service import AudioService
@@ -44,6 +46,10 @@ class InboxCapacityError(GuestSubmissionError):
 
 class InboxRateLimitError(GuestSubmissionError):
     """Raised when the durable hourly submission cap is reached."""
+
+
+class GuestRequestInactiveError(GuestSubmissionError):
+    """Raised when a one-off recording request is no longer active."""
 
 
 def hash_guest_value(domain: str, plaintext: str, secret_key: str) -> str:
@@ -201,7 +207,7 @@ class GuestRecordingService:
         if request_id:
             linked_request = session.get(RecordingRequest, request_id)
             if linked_request is None or not request_is_active(linked_request):
-                raise GuestSubmissionError("recording request is no longer active")
+                raise GuestRequestInactiveError("recording request is no longer active")
         clean_title = title.strip()[:255] if title.strip() else "Guest recording"
         clean_guest_name = guest_name.strip()[:255] if guest_name and guest_name.strip() else None
         row = RecordingSubmission(
@@ -254,7 +260,7 @@ class GuestRecordingService:
         finally:
             staging.unlink(missing_ok=True)
         row.file_path = str(final)
-        self._mark_request_submitted(session, request_id)
+        self._claim_request_submitted(session, request_id)
         session.flush()
         return row
 
@@ -286,17 +292,26 @@ class GuestRecordingService:
         shutil.move(str(pending_path), final)
         row.duration_seconds = self._audio.probe_duration(final)
         row.file_path = str(final)
-        self._mark_request_submitted(session, request_id)
+        self._claim_request_submitted(session, request_id)
         session.flush()
         return row
 
-    def _mark_request_submitted(self, session: Session, request_id: str | None) -> None:
+    def _claim_request_submitted(self, session: Session, request_id: str | None) -> None:
         if not request_id:
             return
-        request = session.get(RecordingRequest, request_id)
-        if request is not None and request.status == RecordingRequestStatus.ACTIVE:
-            request.status = RecordingRequestStatus.SUBMITTED
-            request.submitted_at = utc_now()
+        now = utc_now()
+        result = cast(CursorResult[Any], session.execute(
+            update(RecordingRequest)
+            .where(
+                RecordingRequest.id == request_id,
+                RecordingRequest.status == RecordingRequestStatus.ACTIVE,
+                RecordingRequest.expires_at > now,
+            )
+            .values(status=RecordingRequestStatus.SUBMITTED, submitted_at=now)
+            .execution_options(synchronize_session=False)
+        ))
+        if result.rowcount != 1:
+            raise GuestRequestInactiveError("recording request is no longer active")
 
     def approve(
         self, session: Session, row: RecordingSubmission, reviewed_by_id: str

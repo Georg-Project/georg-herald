@@ -357,9 +357,12 @@ def test_one_off_request_web_single_use_revoke_and_expiry(tmp_path: Path) -> Non
     assert response.status_code == 200
     assert 'value="Weekly testimony"' in response.text
     assert 'value="Ministry Leader"' in response.text
-    response = submit_web_file(client, f"/record/{token}", response.text, title="Weekly testimony")
+    first_html = response.text
+    response = submit_web_file(client, f"/record/{token}", first_html, title="Weekly testimony")
     assert response.status_code == 200
     assert client.get(f"/record/{token}").status_code == 404
+    second_submit = submit_web_file(client, f"/record/{token}", first_html, title="Duplicate")
+    assert second_submit.status_code == 404
     with factory() as session:
         request = session.execute(select(RecordingRequest)).scalar_one()
         assert request.status == RecordingRequestStatus.SUBMITTED
@@ -423,6 +426,71 @@ def test_one_off_request_phone_flow_marks_submitted(tmp_path: Path) -> None:
         submission = session.execute(select(RecordingSubmission)).scalar_one()
         assert submission.request_id == request.id
         assert submission.guest_name == "Ministry Leader"
+
+
+def test_retired_request_phone_pin_cannot_start_recording(tmp_path: Path) -> None:
+    settings, app, client, factory = make_app(tmp_path)
+    login(client)
+    token = create_request_link(client)
+    logout(client)
+    page = client.get(f"/record/{token}")
+    response = client.post(
+        f"/record/{token}/phone", data={"form_token": form_token(page.text)}
+    )
+    assert response.status_code == 200
+    match = re.search(r"enter code (\d{3}-\d{3})", response.text)
+    assert match
+    with factory() as session:
+        recording_request = session.execute(select(RecordingRequest)).scalar_one()
+        recording_request.status = RecordingRequestStatus.REVOKED
+        session.commit()
+    response = plivo_post(
+        client,
+        "/webhooks/plivo/voice/record/verify-pin",
+        {"CallUUID": "retired-request-call", "Digits": match.group(1).replace("-", "")},
+    )
+    assert response.status_code == 200
+    assert "no longer active" in response.text
+    assert parse_xml(response).find("Record") is None
+
+
+def test_cleared_request_guest_name_stays_empty(tmp_path: Path) -> None:
+    settings, app, client, factory = make_app(tmp_path)
+    login(client)
+    token = create_request_link(client)
+    logout(client)
+    page = client.get(f"/record/{token}")
+    response = client.post(
+        f"/record/{token}",
+        data={
+            "form_token": form_token(page.text),
+            "title": "Weekly testimony",
+            "speaker_name": "",
+            "note": "",
+        },
+        files={"file": ("message.webm", b"browser-audio", "audio/webm")},
+    )
+    assert response.status_code == 200
+    with factory() as session:
+        submission = session.execute(select(RecordingSubmission)).scalar_one()
+        assert submission.guest_name is None
+
+
+def test_active_request_revoke_controls_not_truncated(tmp_path: Path) -> None:
+    settings, app, client, factory = make_app(tmp_path)
+    login(client)
+    create_request_link(client)
+    with factory() as session:
+        first_request = session.execute(
+            select(RecordingRequest).order_by(RecordingRequest.created_at.asc())
+        ).scalars().first()
+        assert first_request is not None
+        first_request_id = first_request.id
+    for _ in range(20):
+        create_request_link(client)
+    page = client.get("/audio")
+    assert page.status_code == 200
+    assert f"/audio/guest/requests/{first_request_id}/revoke" in page.text
 
 
 def test_standalone_standing_phone_rotate_disable_and_spoken_confirmation(tmp_path: Path) -> None:

@@ -31,8 +31,10 @@ from herald.audio.dialin import (
 )
 from herald.audio.guest import (
     GuestRecordingService,
+    GuestRequestInactiveError,
     GuestSubmissionError,
     hash_standing_pin,
+    request_is_active,
     standing_entry_token,
     verify_inbox_media_token,
 )
@@ -48,6 +50,7 @@ from herald.db.models import (
     DncChannel,
     DncSource,
     RecipientStatus,
+    RecordingRequest,
 )
 from herald.dnc.service import DncService
 from herald.providers.telephony import TelephonyProvider
@@ -358,6 +361,14 @@ def create_webhooks_router(
         pin_failures: dict[str, int] = {}
         router_mode = bool(settings.dialin_router_url and settings.dialin_router_secret)
 
+        def inbox_request_still_active(
+            session: Session, row: DialInRecordingSession | None
+        ) -> bool:
+            if row is None or not row.is_inbox_submission or not row.request_id:
+                return True
+            recording_request = session.get(RecordingRequest, row.request_id)
+            return recording_request is not None and request_is_active(recording_request)
+
         def xml_response(root: ET.Element) -> Response:
             body = ET.tostring(root, encoding="unicode", xml_declaration=False)
             return Response(content=body, media_type="application/xml")
@@ -534,6 +545,10 @@ def create_webhooks_router(
                                 "/webhooks/plivo/voice/record/captured", step_params(row)
                             )
                         )
+                if row is not None and not inbox_request_still_active(session, row):
+                    return hangup_xml(
+                        "This recording invitation is no longer active. Goodbye."
+                    )
                 if (
                     row is not None
                     and not standing_match
@@ -585,6 +600,10 @@ def create_webhooks_router(
                 return Response(status_code=403)
             with session_factory() as session:
                 row = load_session(session, session_id)
+                if not inbox_request_still_active(session, row):
+                    return hangup_xml(
+                        "This recording invitation is no longer active. Goodbye."
+                    )
                 try:
                     dialin.enter_via_router(
                         row, session_id, entry_token, call_uuid, ts, router_sig
@@ -753,6 +772,10 @@ def create_webhooks_router(
                         try:
                             reference_code = await dialin.save_inbox_recording(
                                 session, row, session_id, call_uuid
+                            )
+                        except GuestRequestInactiveError:
+                            return hangup_xml(
+                                "This recording invitation is no longer active. Goodbye."
                             )
                         except GuestSubmissionError:
                             return hangup_xml(

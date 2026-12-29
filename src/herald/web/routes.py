@@ -26,6 +26,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from herald.audio.dialin import DialInRecordingService, PinCollisionError
 from herald.audio.guest import (
     GuestRecordingService,
+    GuestRequestInactiveError,
     GuestSubmissionError,
     expire_requests,
     generate_guest_token,
@@ -944,14 +945,12 @@ def create_ui_router(
                 church = guest_service.find_dropbox_church(session, lookup_hash)
                 valid_link = church is not None
                 default_title = ""
-                default_speaker = ""
                 request_id = None
             else:
                 recording_request = guest_service.find_active_request(session, lookup_hash)
                 session.commit()
                 valid_link = recording_request is not None
                 default_title = recording_request.title or "" if recording_request else ""
-                default_speaker = recording_request.speaker_name or "" if recording_request else ""
                 request_id = recording_request.id if recording_request else None
             if not valid_link:
                 return guest_not_found()
@@ -964,7 +963,7 @@ def create_ui_router(
                     token=token,
                     lookup_hash=lookup_hash,
                     title=title or default_title,
-                    speaker_name=speaker_name or default_speaker,
+                    speaker_name=speaker_name,
                     error="Choose or record an audio file before submitting.",
                     status_code=422,
                 )
@@ -976,7 +975,7 @@ def create_ui_router(
                     content=content,
                     title=title or default_title or "Guest recording",
                     source_channel="web",
-                    guest_name=speaker_name or default_speaker or None,
+                    guest_name=speaker_name or None,
                     note=note or None,
                     request_id=request_id,
                 )
@@ -988,10 +987,12 @@ def create_ui_router(
                     token=token,
                     lookup_hash=lookup_hash,
                     title=title or default_title,
-                    speaker_name=speaker_name or default_speaker,
+                    speaker_name=speaker_name,
                     error="Audio validation failed. Use MP3, WAV, M4A, OGG, or WebM under 20 MB.",
                     status_code=422,
                 )
+            except GuestRequestInactiveError:
+                return guest_not_found()
             except GuestSubmissionError:
                 return Response(status_code=429, content="recording inbox is full")
         return render_guest_confirmation(request, submission.reference_code)
@@ -1161,11 +1162,22 @@ def create_ui_router(
                     .order_by(RecordingSubmission.created_at.desc())
                 ).scalars().all()
             )
-            recording_requests = list(
+            active_requests = list(
                 session.execute(
-                    select(RecordingRequest).order_by(RecordingRequest.created_at.desc()).limit(20)
+                    select(RecordingRequest)
+                    .where(RecordingRequest.status == RecordingRequestStatus.ACTIVE)
+                    .order_by(RecordingRequest.created_at.desc())
                 ).scalars().all()
             )
+            recent_inactive_requests = list(
+                session.execute(
+                    select(RecordingRequest)
+                    .where(RecordingRequest.status != RecordingRequestStatus.ACTIVE)
+                    .order_by(RecordingRequest.created_at.desc())
+                    .limit(20)
+                ).scalars().all()
+            )
+            recording_requests = active_requests + recent_inactive_requests
             church = get_church(session)
             standing_phone_enabled = bool(church and church.standing_phone_enabled)
             dropbox_enabled = bool(church and church.dropbox_enabled)
