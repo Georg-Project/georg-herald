@@ -78,6 +78,25 @@ Each session PIN is a one-time 6-digit code valid for `HERALD_DIALIN_PIN_TTL_MIN
 
 For Georg-hosted instances using the shared dial-in number, the operator instead sets `HERALD_DIALIN_ROUTER_URL` and `HERALD_DIALIN_ROUTER_SECRET` (provisioned per-deployment by the operator); the church does not need its own DID for this feature in that mode. Self-hosters never need these variables.
 
+#### Guest and ministry recording inbox (optional)
+
+Once dial-in recording is configured, an administrator can open **Audio → Guest & Ministry Recording** and enable a rotatable standing 6-digit church recording code. Callers dial the same number, enter that code, record/review/save through the normal phone menu, and hear a 3-digit confirmation number digit-by-digit. Their recording does **not** enter the blast audio library directly. It lands in **Pending Recordings (Inbox)**, where a sender or administrator previews it, edits the title if needed, and chooses **Approve to Library** or **Discard**.
+
+The same section provides two web-based bearer-link flows:
+
+- **Standing unlisted drop-box link** (`/drop/{token}`): optional, admin-enabled, and rotatable. It supports browser recording or audio-file upload with optional name/note fields, plus an on-demand 15-minute phone PIN when dial-in is configured.
+- **One-off request links** (`/record/{token}`): created by a sender/administrator with optional pre-filled title and speaker name and a 24/48/72 hour lifetime. They are single-use and revocable.
+
+Copy each plaintext code or URL immediately from the one-time flash. Herald stores only keyed HMAC hashes, so the plaintext cannot be recovered later; rotate the code/link if it is lost or exposed. Pending submissions never become blastable unless approved. Guardrails are configured with:
+
+```bash
+# HERALD_INBOX_MAX_PENDING=20       # maximum simultaneous pending items, 1-100
+# HERALD_INBOX_MAX_PER_HOUR=10      # durable trailing-hour submission cap, 1-100
+# HERALD_INBOX_RETENTION_DAYS=7     # pending-item lifetime before purge, 1-30
+```
+
+When the pending cap or hourly cap is reached, web submission returns HTTP `429` and phone callers hear a polite message before hangup. Herald's startup/hourly purge deletes expired pending MP3s. Include `data/audio/inbox` in normal data-directory backups until items are approved, discarded, or expired.
+
 ### US SMS A2P 10DLC checklist
 
 Before production US SMS sending:

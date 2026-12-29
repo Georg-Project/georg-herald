@@ -642,7 +642,7 @@ def test_pin_hash_never_plaintext_and_domain_separated(tmp_path: Path) -> None:
         assert row.pin_hash != raw
 
 
-def test_alembic_upgrade_includes_0007(tmp_path: Path) -> None:
+def test_alembic_upgrade_includes_0008(tmp_path: Path) -> None:
     from alembic import command
     from alembic.config import Config
 
@@ -654,7 +654,7 @@ def test_alembic_upgrade_includes_0007(tmp_path: Path) -> None:
 
     conn = sqlite3.connect(str(db_path))
     version = conn.execute("select version_num from alembic_version").fetchone()[0]
-    assert version == "0007_dialin_recording_sessions"
+    assert version == "0008_guest_recording_submissions"
     columns = [r[1] for r in conn.execute("PRAGMA table_info(dialin_recording_sessions)")]
     for expected in (
         "id", "pin_hash", "title", "created_by_id", "status", "call_uuid",

@@ -8,6 +8,9 @@ owning construction. No raw phone numbers are ever logged here.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +18,7 @@ from typing import cast
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from herald.audio.dialin import (
@@ -25,12 +29,20 @@ from herald.audio.dialin import (
     hash_dialin_pin,
     verify_pending_media_token,
 )
-from herald.audio.service import build_signed_media_url
+from herald.audio.guest import (
+    GuestRecordingService,
+    GuestSubmissionError,
+    hash_standing_pin,
+    standing_entry_token,
+    verify_inbox_media_token,
+)
+from herald.audio.service import AudioService, build_signed_media_url
 from herald.config import HeraldSettings
 from herald.db.models import (
     AudioAsset,
     Blast,
     BlastRecipient,
+    ChurchSettings,
     DialInRecordingSession,
     DialInSessionStatus,
     DncChannel,
@@ -93,6 +105,25 @@ def create_webhooks_router(
             )
         except TypeError:
             return bool(checker(url, body, signature, token))
+
+    @router.get("/media/inbox/{submission_id}")
+    def get_inbox_media(submission_id: str, token: str = "") -> Response:
+        if not verify_inbox_media_token(submission_id, token, settings.secret_key):
+            return Response(status_code=403)
+        from herald.db.models import RecordingSubmission, RecordingSubmissionStatus
+
+        with session_factory() as session:
+            row = session.get(RecordingSubmission, submission_id)
+            if (
+                row is None
+                or row.status != RecordingSubmissionStatus.PENDING
+                or not row.file_path
+            ):
+                return Response(status_code=404)
+            path = Path(row.file_path)
+            if not path.exists():
+                return Response(status_code=404)
+            return FileResponse(path, media_type="audio/mpeg")
 
     @router.get("/media/{asset_id}")
     def get_media(asset_id: str, token: str = "") -> Response:
@@ -394,6 +425,27 @@ def create_webhooks_router(
                 return False
             return dialin.verify_step(row, call_uuid, step_token)
 
+        def capacity_available(session: Session) -> bool:
+            try:
+                GuestRecordingService(settings, AudioService(settings)).check_capacity(session)
+                return True
+            except GuestSubmissionError:
+                return False
+
+        def verify_standing_router_signature(
+            channel_id: str, call_uuid: str, ts: int, router_sig: str
+        ) -> bool:
+            if not settings.dialin_router_secret:
+                return False
+            if abs(int(time.time()) - ts) > 60:
+                return False
+            expected = hmac.new(
+                settings.dialin_router_secret.encode("utf-8"),
+                f"{channel_id}:{call_uuid}:{ts}".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            return hmac.compare_digest(router_sig, expected)
+
         @router.get("/media/pending/{session_id}")
         def get_pending_media(session_id: str, token: str = "") -> Response:
             if not verify_pending_media_token(session_id, token, settings.secret_key):
@@ -449,7 +501,44 @@ def create_webhooks_router(
             pin_hash = hash_dialin_pin(digits, settings.secret_key)
             with session_factory() as session:
                 row = dialin.find_by_pin_hash(session, pin_hash)
-                if row is not None and dialin.verify_standalone_pin(row, digits, call_uuid):
+                standing_match = False
+                if row is None:
+                    church = session.execute(
+                        select(ChurchSettings).limit(1)
+                    ).scalars().first()
+                    standing_match = bool(
+                        church is not None
+                        and church.standing_phone_enabled
+                        and church.standing_phone_code_hash
+                        and hmac.compare_digest(
+                            church.standing_phone_code_hash,
+                            hash_standing_pin(digits, settings.secret_key),
+                        )
+                    )
+                    if standing_match:
+                        if not capacity_available(session):
+                            return hangup_xml(
+                                "The recording inbox is currently full. Please try again later."
+                            )
+                        try:
+                            row = dialin.spawn_inbox_session(session)
+                            dialin.bind_inbox_call(row, call_uuid)
+                        except (GuestSubmissionError, InvalidTokenError):
+                            return hangup_xml(
+                                "The recording inbox is currently full. Please try again later."
+                            )
+                        session.commit()
+                        pin_failures.pop(call_uuid, None)
+                        return record_xml(
+                            action_url(
+                                "/webhooks/plivo/voice/record/captured", step_params(row)
+                            )
+                        )
+                if (
+                    row is not None
+                    and not standing_match
+                    and dialin.verify_standalone_pin(row, digits, call_uuid)
+                ):
                     session.commit()
                     pin_failures.pop(call_uuid, None)
                     return record_xml(
@@ -504,6 +593,54 @@ def create_webhooks_router(
                     return Response(status_code=403)
                 session.commit()
                 assert row is not None
+                return record_xml(
+                    action_url("/webhooks/plivo/voice/record/captured", step_params(row))
+                )
+
+        @router.post("/webhooks/plivo/voice/record/standing-enter")
+        async def dialin_standing_enter(
+            request: Request,
+            standing_token: str = "",
+            channel_id: str = "",
+            ts: int = 0,
+            router_sig: str = "",
+        ) -> Response:
+            """Shared-router standing-code entry (router v1.1 additive seam)."""
+            if not router_mode:
+                return Response(status_code=404)
+            body, params = await parse_form(request)
+            del body
+            call_uuid = str(params.get("CallUUID") or "")
+            if not standing_token or not channel_id or not call_uuid or not ts or not router_sig:
+                return Response(status_code=403)
+            if not verify_standing_router_signature(channel_id, call_uuid, ts, router_sig):
+                return Response(status_code=403)
+            with session_factory() as session:
+                church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
+                if (
+                    church is None
+                    or not church.standing_phone_enabled
+                    or not church.standing_phone_session_id
+                    or not hmac.compare_digest(
+                        standing_token,
+                        standing_entry_token(
+                            church.standing_phone_session_id, settings.secret_key
+                        ),
+                    )
+                ):
+                    return Response(status_code=403)
+                if not capacity_available(session):
+                    return hangup_xml(
+                        "The recording inbox is currently full. Please try again later."
+                    )
+                try:
+                    row = dialin.spawn_inbox_session(session)
+                    dialin.bind_inbox_call(row, call_uuid)
+                except (GuestSubmissionError, InvalidTokenError):
+                    return hangup_xml(
+                        "The recording inbox is currently full. Please try again later."
+                    )
+                session.commit()
                 return record_xml(
                     action_url("/webhooks/plivo/voice/record/captured", step_params(row))
                 )
@@ -609,6 +746,23 @@ def create_webhooks_router(
                     session.commit()
                     return record_xml(captured_url)
                 if digit == "3":
+                    if row.is_inbox_submission:
+                        try:
+                            reference_code = await dialin.save_inbox_recording(
+                                session, row, session_id, call_uuid
+                            )
+                        except GuestSubmissionError:
+                            return hangup_xml(
+                                "The recording inbox is currently full. Please try again later."
+                            )
+                        except DialInError:
+                            return Response(status_code=422)
+                        session.commit()
+                        spoken = ", ".join(reference_code)
+                        return hangup_xml(
+                            "Your recording has been submitted for review. "
+                            f"Your confirmation number is {spoken}. Thank you. Goodbye."
+                        )
                     try:
                         await dialin.save_recording(session, row, session_id, call_uuid)
                     except DialInError:

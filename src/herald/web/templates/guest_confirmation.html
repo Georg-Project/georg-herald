@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Recording Submitted — Herald{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Recording submitted</h1>
+  <p>Your recording has been submitted for moderator review.</p>
+  <p><strong>Confirmation number: #{{ reference_code }}</strong></p>
+  <p class="muted">When spoken digit by digit: {{ spoken_reference }}.</p>
+  <p class="muted">Keep this number if you need to ask the church about your submission. This link cannot be used again to view the recording.</p>
+</div>
+{% endblock %}
