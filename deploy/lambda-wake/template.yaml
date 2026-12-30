@@ -99,6 +99,14 @@ Resources:
       FunctionUrlAuthType: NONE
       InvokedViaFunctionUrl: true
 
+  WakeFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WakeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
 Outputs:
   WakeFunctionUrl:
     Description: Public wake-up URL. Use this for guest access or append /plivo/answer for Plivo.

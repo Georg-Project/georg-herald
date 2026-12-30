@@ -413,6 +413,14 @@ def test_cloudformation_template_exposes_plivo_answer_output() -> None:
     assert "FunctionName: herald-wake" in template
 
 
+def test_cloudformation_template_grants_both_function_url_invoke_permissions() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    assert "Action: lambda:InvokeFunctionUrl" in template
+    assert "Action: lambda:InvokeFunction\n" in template
+    assert template.count("InvokedViaFunctionUrl: true") == 2
+
+
 def test_manual_iam_policy_scopes_start_to_placeholder_instance() -> None:
     assert validate_iam_policy(json.loads(POLICY_PATH.read_text())) == []
 
