@@ -49,6 +49,11 @@ class HeraldSettings(BaseSettings):
     dialin_router_secret: str | None = None
     dialin_pin_ttl_minutes: int = Field(default=15, ge=1, le=60)
 
+    # Guest recording inbox guardrails (ADR 0005).
+    inbox_max_pending: int = Field(default=20, ge=1, le=100)
+    inbox_max_per_hour: int = Field(default=10, ge=1, le=100)
+    inbox_retention_days: int = Field(default=7, ge=1, le=30)
+
     oidc_provider: str | None = None
     oidc_issuer: str | None = None
     oidc_client_id: str | None = None

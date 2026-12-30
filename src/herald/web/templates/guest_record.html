@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Submit a Recording — Herald{% endblock %}
+{% block content %}
+<h1>Submit a Recording</h1>
+{% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+<div class="card">
+  <p class="muted">Record a short message in your browser or choose an audio file. A church moderator will review it before it can be used.</p>
+  <div class="actions">
+    <button type="button" id="rec-start" class="secondary">Start browser recording</button>
+    <button type="button" id="rec-stop" class="secondary" disabled>Stop</button>
+  </div>
+  <audio id="rec-preview" controls style="display:none;width:100%;margin-top:.8rem;"></audio>
+  <form method="post" action="/{{ kind }}/{{ token }}" enctype="multipart/form-data" id="rec-form">
+    <input type="hidden" name="form_token" value="{{ form_token }}">
+    <label>Title</label>
+    <input type="text" name="title" value="{{ title }}" maxlength="255">
+    <label>Your name (optional)</label>
+    <input type="text" name="speaker_name" value="{{ speaker_name }}" maxlength="255">
+    <label>Note for the reviewer (optional)</label>
+    <textarea name="note" maxlength="1000"></textarea>
+    <label>Audio file (.mp3, .wav, .m4a, .ogg, .webm)</label>
+    <input type="file" name="file" id="rec-file" accept=".mp3,.wav,.m4a,.ogg,.webm">
+    <div class="actions"><button type="submit">Submit for review</button></div>
+  </form>
+</div>
+{% if dialin_number %}
+<div class="card">
+  <h2>Record by phone instead</h2>
+  <p class="muted">Get a one-time 15-minute phone code. The code is shown only here.</p>
+  <form method="post" action="/{{ kind }}/{{ token }}/phone">
+    <input type="hidden" name="form_token" value="{{ form_token }}">
+    <button type="submit" class="secondary">Get phone recording code</button>
+  </form>
+</div>
+{% endif %}
+<script>
+(function () {
+  let recorder = null, chunks = [];
+  const startBtn = document.getElementById('rec-start');
+  const stopBtn = document.getElementById('rec-stop');
+  const preview = document.getElementById('rec-preview');
+  const fileInput = document.getElementById('rec-file');
+  startBtn.addEventListener('click', async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        const ext = blob.type.includes('ogg') ? '.ogg' : '.webm';
+        const file = new File([blob], 'recording' + ext, { type: blob.type });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        fileInput.files = dt.files;
+        preview.src = URL.createObjectURL(blob);
+        preview.style.display = 'block';
+        stream.getTracks().forEach((t) => t.stop());
+      };
+      recorder.start();
+      startBtn.disabled = true; stopBtn.disabled = false;
+    } catch (err) {
+      alert('Microphone access was denied or is unavailable.');
+    }
+  });
+  stopBtn.addEventListener('click', () => {
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    startBtn.disabled = false; stopBtn.disabled = true;
+  });
+})();
+</script>
+{% endblock %}

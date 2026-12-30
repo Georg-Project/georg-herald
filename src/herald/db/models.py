@@ -100,6 +100,20 @@ class DialInSessionStatus(enum.StrEnum):
     CANCELLED = "cancelled"
 
 
+class RecordingRequestStatus(enum.StrEnum):
+    ACTIVE = "active"
+    SUBMITTED = "submitted"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+
+
+class RecordingSubmissionStatus(enum.StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    DISCARDED = "discarded"
+    EXPIRED = "expired"
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -149,6 +163,11 @@ class ChurchSettings(Base):
     )
     max_recipients_per_blast: Mapped[int] = mapped_column(Integer, default=500)
     max_spend_usd_per_blast: Mapped[float] = mapped_column(Float, default=25.0)
+    standing_phone_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    standing_phone_code_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    standing_phone_session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dropbox_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    dropbox_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
@@ -256,6 +275,11 @@ class DialInRecordingSession(Base):
         ForeignKey("audio_assets.id"), nullable=True
     )
     failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    is_inbox_submission: Mapped[bool] = mapped_column(Boolean, default=False)
+    request_id: Mapped[str | None] = mapped_column(
+        ForeignKey("recording_requests.id"), nullable=True
+    )
+    submission_channel: Mapped[str | None] = mapped_column(String(16), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -264,3 +288,58 @@ class DialInRecordingSession(Base):
 
     created_by: Mapped[User | None] = relationship()
     audio_asset: Mapped[AudioAsset | None] = relationship()
+    recording_request: Mapped[RecordingRequest | None] = relationship()
+
+
+class RecordingRequest(Base):
+    __tablename__ = "recording_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    speaker_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[RecordingRequestStatus] = mapped_column(
+        Enum(RecordingRequestStatus, native_enum=False), default=RecordingRequestStatus.ACTIVE
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_by: Mapped[User | None] = relationship()
+    submissions: Mapped[list[RecordingSubmission]] = relationship(back_populates="request")
+
+
+class RecordingSubmission(Base):
+    __tablename__ = "recording_submissions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    reference_code: Mapped[str] = mapped_column(String(3), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    guest_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    file_path: Mapped[str] = mapped_column(String(1024))
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_channel: Mapped[str] = mapped_column(String(16))
+    status: Mapped[RecordingSubmissionStatus] = mapped_column(
+        Enum(RecordingSubmissionStatus, native_enum=False),
+        default=RecordingSubmissionStatus.PENDING,
+    )
+    request_id: Mapped[str | None] = mapped_column(
+        ForeignKey("recording_requests.id"), nullable=True
+    )
+    dialin_session_id: Mapped[str | None] = mapped_column(
+        ForeignKey("dialin_recording_sessions.id"), nullable=True
+    )
+    audio_asset_id: Mapped[str | None] = mapped_column(
+        ForeignKey("audio_assets.id"), nullable=True
+    )
+    reviewed_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    request: Mapped[RecordingRequest | None] = relationship(back_populates="submissions")
+    dialin_session: Mapped[DialInRecordingSession | None] = relationship()
+    audio_asset: Mapped[AudioAsset | None] = relationship()
+    reviewed_by: Mapped[User | None] = relationship()

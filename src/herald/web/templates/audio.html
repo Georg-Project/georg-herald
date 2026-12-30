@@ -63,6 +63,108 @@
 {% endif %}
 </div>
 {% endif %}
+{% if user and user.role.value in ['sender', 'admin'] %}
+<div class="card">
+  <h2>Pending Recordings (Inbox)</h2>
+  {% if inbox_items %}
+  <table>
+    <thead><tr><th>Reference</th><th>Title</th><th>From</th><th>Preview</th><th>Review</th></tr></thead>
+    <tbody>
+    {% for item in inbox_items %}
+      <tr>
+        <td>#{{ item.reference_code }}</td>
+        <td>{{ item.title }}{% if item.note %}<div class="muted">{{ item.note }}</div>{% endif %}</td>
+        <td>{{ item.guest_name or item.source_channel }}</td>
+        <td><audio controls preload="none" src="{{ item.play_url }}" style="height:32px;"></audio></td>
+        <td>
+          <form method="post" action="/audio/inbox/{{ item.id }}/approve" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="text" name="title" value="{{ item.title }}" style="width:150px;display:inline-block;">
+            <button type="submit">Approve to Library</button>
+          </form>
+          <form method="post" action="/audio/inbox/{{ item.id }}/discard" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Discard</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No pending guest recordings.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Guest & Ministry Recording</h2>
+  <div class="row">
+    {% if user.role.value == 'admin' %}
+    {% if dialin_number %}
+    <div>
+      <h3>Standing church recording code</h3>
+      <p class="muted">Status: {{ 'enabled' if standing_phone_enabled else 'disabled' }}. Rotating immediately retires the old code.</p>
+      <form method="post" action="/audio/guest/standing-phone/rotate" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary">{{ 'Rotate' if standing_phone_enabled else 'Enable' }} code</button>
+      </form>
+      {% if standing_phone_enabled %}
+      <form method="post" action="/audio/guest/standing-phone/disable" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="danger">Disable</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
+    <div>
+      <h3>Standing unlisted drop-box link</h3>
+      <p class="muted">Status: {{ 'enabled' if dropbox_enabled else 'disabled' }}. Rotating immediately retires the old link.</p>
+      <form method="post" action="/audio/guest/dropbox/rotate" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary">{{ 'Rotate' if dropbox_enabled else 'Enable' }} link</button>
+      </form>
+      {% if dropbox_enabled %}
+      <form method="post" action="/audio/guest/dropbox/disable" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="danger">Disable</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
+    <div>
+      <h3>Request a recording</h3>
+      <form method="post" action="/audio/guest/requests/create">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Title (optional)</label><input type="text" name="title">
+        <label>Speaker name (optional)</label><input type="text" name="speaker_name">
+        <label>Link lifetime</label>
+        <select name="ttl_hours"><option value="24">24 hours</option><option value="48">48 hours</option><option value="72">72 hours</option></select>
+        <div class="actions"><button type="submit" class="secondary">Create one-off link</button></div>
+      </form>
+    </div>
+  </div>
+  {% if recording_requests %}
+  <table>
+    <thead><tr><th>Title</th><th>Speaker</th><th>Status</th><th>Expires</th><th></th></tr></thead>
+    <tbody>
+    {% for r in recording_requests %}
+      <tr>
+        <td>{{ r.title or 'Recording request' }}</td>
+        <td>{{ r.speaker_name or '—' }}</td>
+        <td>{{ r.status.value }}</td>
+        <td>{{ r.expires_at.strftime('%Y-%m-%d %H:%M UTC') }}</td>
+        <td>
+          {% if r.status.value == 'active' %}
+          <form method="post" action="/audio/guest/requests/{{ r.id }}/revoke" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Revoke</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endif %}
 <div class="card">
   <h2>Saved audio</h2>
   {% if assets %}

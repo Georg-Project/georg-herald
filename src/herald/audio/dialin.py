@@ -31,6 +31,7 @@ from herald.config import HeraldSettings
 from herald.db.models import (
     AudioAsset,
     AudioSource,
+    ChurchSettings,
     DialInRecordingSession,
     DialInSessionStatus,
     new_id,
@@ -236,14 +237,22 @@ class DialInRouterClient:
         self._client = client
 
     async def register(
-        self, *, session_id: str, pin: str, target_url: str, ttl_seconds: int
+        self,
+        *,
+        session_id: str,
+        pin: str,
+        target_url: str,
+        ttl_seconds: int | None,
+        standing: bool = False,
     ) -> None:
         payload = {
             "session_id": session_id,
             "pin": pin,
             "target_url": target_url,
-            "ttl_seconds": ttl_seconds,
+            "ttl_seconds": None if standing else ttl_seconds,
         }
+        if standing:
+            payload["standing"] = True
         headers = {"Authorization": f"Bearer {self._router_secret}"}
 
         async def _post(c: httpx.AsyncClient) -> httpx.Response:
@@ -341,6 +350,9 @@ class DialInRecordingService:
         session: Session,
         title: str | None = None,
         created_by_id: str | None = None,
+        is_inbox_submission: bool = False,
+        request_id: str | None = None,
+        submission_channel: str | None = None,
     ) -> tuple[DialInRecordingSession, str]:
         """Create a PENDING session with a collision-free PIN; returns (row, plaintext PIN).
 
@@ -393,12 +405,97 @@ class DialInRecordingService:
                 title=title,
                 created_by_id=created_by_id,
                 status=DialInSessionStatus.PENDING,
+                is_inbox_submission=is_inbox_submission,
+                request_id=request_id,
+                submission_channel=submission_channel,
                 expires_at=utc_now() + ttl,
             )
             session.add(row)
             session.flush()
             return row, pin
         raise PinCollisionError("could not allocate a collision-free PIN")
+
+    def spawn_inbox_session(
+        self,
+        db_session: Session,
+        *,
+        title: str | None = None,
+        request_id: str | None = None,
+    ) -> DialInRecordingSession:
+        """Create an internal inbox dial-in session for an already-authenticated standing call."""
+        from herald.audio.guest import GuestRecordingService, hash_guest_value
+
+        GuestRecordingService(self._settings, self._audio).check_capacity(db_session)
+        row = DialInRecordingSession(
+            pin_hash=hash_guest_value(
+                "dialin-pin", secrets.token_urlsafe(18), self._settings.secret_key
+            ),
+            title=title or "Guest phone recording",
+            status=DialInSessionStatus.PENDING,
+            is_inbox_submission=True,
+            request_id=request_id,
+            submission_channel="phone",
+            expires_at=utc_now() + timedelta(minutes=self._settings.dialin_pin_ttl_minutes),
+        )
+        db_session.add(row)
+        db_session.flush()
+        return row
+
+    def bind_inbox_call(
+        self, row: DialInRecordingSession, call_uuid: str
+    ) -> DialInRecordingSession:
+        if row.status != DialInSessionStatus.PENDING or not self._is_active(row):
+            raise InvalidTokenError("inbox dial-in session is not active")
+        row.call_uuid = call_uuid
+        row.status = DialInSessionStatus.RECORDING
+        return row
+
+    async def rotate_standing_code(self, church: ChurchSettings) -> tuple[str, str]:
+        """Register/re-register the standing code and return (plaintext code, session id).
+
+        The plaintext code is returned solely for the one-time admin flash; only
+        its HMAC hash should be assigned to ``ChurchSettings`` by the caller.
+        """
+        from urllib.parse import urlencode
+
+        from herald.audio.guest import (
+            generate_standing_code,
+            hash_standing_pin,
+            standing_entry_token,
+        )
+        for _ in range(MAX_PIN_RETRIES):
+            code = generate_standing_code()
+            if (
+                church.standing_phone_code_hash
+                and hmac.compare_digest(
+                    hash_standing_pin(code, self._settings.secret_key),
+                    church.standing_phone_code_hash,
+                )
+            ):
+                continue
+            session_id = new_id()
+            if self._router is not None:
+                token = standing_entry_token(session_id, self._settings.secret_key)
+                target_url = (
+                    f"{self._settings.base_url}/webhooks/plivo/voice/record/standing-enter"
+                    f"?{urlencode({'standing_token': token})}"
+                )
+                try:
+                    await self._router.register(
+                        session_id=session_id,
+                        pin=code,
+                        target_url=target_url,
+                        ttl_seconds=None,
+                        standing=True,
+                    )
+                except PinCollisionError:
+                    continue
+            return code, session_id
+        raise PinCollisionError("could not allocate a collision-free standing code")
+
+    async def disable_standing_code(self, session_id: str | None) -> None:
+        if self._router is not None and session_id:
+            await self._router.invalidate(session_id)
 
     def _is_active(self, row: DialInRecordingSession) -> bool:
         exp = row.expires_at
@@ -552,6 +649,39 @@ class DialInRecordingService:
         if self._router is not None:
             await self._router.invalidate(row.id)
         return asset
+
+    async def save_inbox_recording(
+        self,
+        db_session: Session,
+        row: DialInRecordingSession,
+        session_id: str,
+        call_uuid: str,
+    ) -> str:
+        """Move the pending capture into the moderated inbox and return its confirmation code."""
+        from herald.audio.guest import GuestRecordingService
+
+        if row.id != session_id or row.call_uuid != call_uuid:
+            raise InvalidTokenError("session/call binding mismatch")
+        if not row.pending_audio_path:
+            raise DialInError("no pending recording to save")
+        import asyncio
+
+        pending = Path(row.pending_audio_path)
+        if not await asyncio.to_thread(pending.exists):
+            raise DialInError("pending recording file is missing")
+        submission = GuestRecordingService(self._settings, self._audio).create_phone_submission(
+            db_session,
+            pending_path=pending,
+            title=row.title or "Guest phone recording",
+            dialin_session_id=row.id,
+            request_id=row.request_id,
+        )
+        row.status = DialInSessionStatus.SAVED
+        row.pending_audio_path = None
+        db_session.flush()
+        if self._router is not None:
+            await self._router.invalidate(row.id)
+        return submission.reference_code
 
     async def cancel_session(self, db_session: Session, row: DialInRecordingSession) -> None:
         import asyncio

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from herald import __version__
 from herald.audio.dialin import DialInRecordingService, DialInRouterClient
+from herald.audio.guest import GuestRecordingService
 from herald.audio.service import AudioService, CommandRunner
 from herald.auth.entitlements import EntitlementClient
 from herald.auth.oidc_config import OIDCRuntimeConfig, resolve_oidc_config
@@ -183,6 +184,7 @@ def create_app(
 
     orchestrator = BlastOrchestrator(app_settings)
     audio_service = AudioService(app_settings, runner=audio_runner)
+    guest_recording_service = GuestRecordingService(app_settings, audio_service)
     dialin_service = DialInRecordingService(
         app_settings,
         audio_service,
@@ -219,6 +221,7 @@ def create_app(
                 with session_factory() as session:
                     orchestrator.purge_expired_recipients(session)
                     dialin_service.purge_expired_sessions(session)
+                    guest_recording_service.purge_expired_submissions(session)
                     session.commit()
             except Exception:
                 pass
@@ -267,6 +270,7 @@ def create_app(
     app.state.orchestrator = orchestrator
     app.state.audio_service = audio_service
     app.state.dialin_service = dialin_service
+    app.state.guest_recording_service = guest_recording_service
     app.state.dnc_service = dnc_service
     app.state.entitlement_client = entitlements
 

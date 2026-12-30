@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -24,6 +24,19 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from herald.audio.dialin import DialInRecordingService, PinCollisionError
+from herald.audio.guest import (
+    GuestRecordingService,
+    GuestRequestInactiveError,
+    GuestSubmissionError,
+    expire_requests,
+    generate_guest_token,
+    guest_form_token,
+    hash_dropbox_token,
+    hash_request_token,
+    hash_standing_pin,
+    sign_inbox_media_token,
+    verify_guest_form_token,
+)
 from herald.audio.service import AudioService, AudioValidationError, build_signed_media_url
 from herald.auth.entitlements import Entitlement, EntitlementClient
 from herald.auth.oidc_config import (
@@ -71,6 +84,10 @@ from herald.db.models import (
     DncChannel,
     DncSource,
     RecipientStatus,
+    RecordingRequest,
+    RecordingRequestStatus,
+    RecordingSubmission,
+    RecordingSubmissionStatus,
     Sms10DlcStatus,
     User,
     UserRole,
@@ -112,6 +129,7 @@ def create_ui_router(
     router = APIRouter()
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     box = SecretBox(settings.secret_key)
+    guest_service = GuestRecordingService(settings, audio_service)
     jwks_caches: dict[str, JWKSCache] = {}
 
     # -- helpers ----------------------------------------------------------
@@ -845,6 +863,283 @@ def create_ui_router(
             session.commit()
         return redirect("/settings")
 
+    # -- unauthenticated guest recording pages (ADR 0005) ---------------------
+
+    def protect_guest_response(response: HTMLResponse) -> HTMLResponse:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    def render_guest_page(
+        request: Request,
+        *,
+        kind: str,
+        token: str,
+        lookup_hash: str,
+        title: str = "",
+        speaker_name: str = "",
+        flash: str | None = None,
+        error: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        response = templates.TemplateResponse(
+            request,
+            "guest_record.html",
+            {
+                "request": request,
+                "user": None,
+                "csrf_token": "",
+                "suspended_banner": False,
+                "kind": kind,
+                "token": token,
+                "form_token": guest_form_token(kind, lookup_hash, settings.secret_key),
+                "title": title,
+                "speaker_name": speaker_name,
+                "flash": flash,
+                "error": error,
+                "dialin_number": settings.dialin_number,
+            },
+            status_code=status_code,
+        )
+        return protect_guest_response(response)
+
+    def render_guest_confirmation(request: Request, reference_code: str) -> HTMLResponse:
+        response = templates.TemplateResponse(
+            request,
+            "guest_confirmation.html",
+            {
+                "request": request,
+                "user": None,
+                "csrf_token": "",
+                "suspended_banner": False,
+                "flash": None,
+                "reference_code": reference_code,
+                "spoken_reference": ", ".join(reference_code),
+            },
+        )
+        return protect_guest_response(response)
+
+    def guest_not_found() -> HTMLResponse:
+        return protect_guest_response(HTMLResponse("Not found", status_code=404))
+
+    async def submit_guest_audio(
+        request: Request,
+        *,
+        kind: str,
+        token: str,
+        file: UploadFile | None,
+        form_token: str,
+        title: str,
+        speaker_name: str,
+        note: str,
+    ) -> Response:
+        lookup_hash = (
+            hash_dropbox_token(token, settings.secret_key)
+            if kind == "drop"
+            else hash_request_token(token, settings.secret_key)
+        )
+        with session_factory() as session:
+            church = None
+            recording_request = None
+            if kind == "drop":
+                church = guest_service.find_dropbox_church(session, lookup_hash)
+                valid_link = church is not None
+                default_title = ""
+                request_id = None
+            else:
+                recording_request = guest_service.find_active_request(session, lookup_hash)
+                session.commit()
+                valid_link = recording_request is not None
+                default_title = recording_request.title or "" if recording_request else ""
+                request_id = recording_request.id if recording_request else None
+            if not valid_link:
+                return guest_not_found()
+            if not verify_guest_form_token(kind, lookup_hash, form_token, settings.secret_key):
+                return Response(status_code=403, content="invalid form token")
+            if file is None or not file.filename:
+                return render_guest_page(
+                    request,
+                    kind=kind,
+                    token=token,
+                    lookup_hash=lookup_hash,
+                    title=title or default_title,
+                    speaker_name=speaker_name,
+                    error="Choose or record an audio file before submitting.",
+                    status_code=422,
+                )
+            content = await file.read(audio_service.max_bytes + 1)
+            try:
+                submission = guest_service.create_submission(
+                    session,
+                    filename=file.filename,
+                    content=content,
+                    title=title or default_title or "Guest recording",
+                    source_channel="web",
+                    guest_name=speaker_name or None,
+                    note=note or None,
+                    request_id=request_id,
+                )
+                session.commit()
+            except AudioValidationError:
+                return render_guest_page(
+                    request,
+                    kind=kind,
+                    token=token,
+                    lookup_hash=lookup_hash,
+                    title=title or default_title,
+                    speaker_name=speaker_name,
+                    error="Audio validation failed. Use MP3, WAV, M4A, OGG, or WebM under 20 MB.",
+                    status_code=422,
+                )
+            except GuestRequestInactiveError:
+                return guest_not_found()
+            except GuestSubmissionError:
+                return Response(status_code=429, content="recording inbox is full")
+        return render_guest_confirmation(request, submission.reference_code)
+
+    async def start_guest_phone(
+        request: Request,
+        *,
+        kind: str,
+        token: str,
+        form_token: str,
+    ) -> Response:
+        lookup_hash = (
+            hash_dropbox_token(token, settings.secret_key)
+            if kind == "drop"
+            else hash_request_token(token, settings.secret_key)
+        )
+        if not settings.dialin_number or dialin_service is None:
+            return guest_not_found()
+        with session_factory() as session:
+            recording_request = None
+            if kind == "drop":
+                valid_link = guest_service.find_dropbox_church(session, lookup_hash) is not None
+                title = "Guest phone recording"
+                speaker = ""
+                request_id = None
+            else:
+                recording_request = guest_service.find_active_request(session, lookup_hash)
+                session.commit()
+                valid_link = recording_request is not None
+                title = (
+                    (recording_request.title if recording_request else None)
+                    or "Guest phone recording"
+                )
+                speaker = (recording_request.speaker_name if recording_request else None) or ""
+                request_id = recording_request.id if recording_request else None
+            if not valid_link:
+                return guest_not_found()
+            if not verify_guest_form_token(kind, lookup_hash, form_token, settings.secret_key):
+                return Response(status_code=403, content="invalid form token")
+            try:
+                guest_service.check_capacity(session)
+                _row, pin = await dialin_service.create_session(
+                    session,
+                    title=title,
+                    is_inbox_submission=True,
+                    request_id=request_id,
+                    submission_channel="phone",
+                )
+                session.commit()
+            except GuestSubmissionError:
+                return Response(status_code=429, content="recording inbox is full")
+            except PinCollisionError:
+                return Response(status_code=503, content="could not allocate a PIN; try again")
+        return render_guest_page(
+            request,
+            kind=kind,
+            token=token,
+            lookup_hash=lookup_hash,
+            title=title if kind == "record" else "",
+            speaker_name=speaker,
+            flash=(
+                f"Call {settings.dialin_number} and enter code {pin[:3]}-{pin[3:]} "
+                f"within {settings.dialin_pin_ttl_minutes} minutes."
+            ),
+        )
+
+    @router.get("/drop/{token}", response_class=HTMLResponse)
+    def dropbox_page(request: Request, token: str) -> Response:
+        lookup_hash = hash_dropbox_token(token, settings.secret_key)
+        with session_factory() as session:
+            if guest_service.find_dropbox_church(session, lookup_hash) is None:
+                return guest_not_found()
+        return render_guest_page(request, kind="drop", token=token, lookup_hash=lookup_hash)
+
+    @router.post("/drop/{token}", response_class=HTMLResponse)
+    async def dropbox_submit(
+        request: Request,
+        token: str,
+        file: UploadFile | None = None,
+        form_token: Annotated[str, Form()] = "",
+        title: Annotated[str, Form()] = "",
+        speaker_name: Annotated[str, Form()] = "",
+        note: Annotated[str, Form()] = "",
+    ) -> Response:
+        return await submit_guest_audio(
+            request,
+            kind="drop",
+            token=token,
+            file=file,
+            form_token=form_token,
+            title=title,
+            speaker_name=speaker_name,
+            note=note,
+        )
+
+    @router.post("/drop/{token}/phone", response_class=HTMLResponse)
+    async def dropbox_phone(
+        request: Request, token: str, form_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        return await start_guest_phone(request, kind="drop", token=token, form_token=form_token)
+
+    @router.get("/record/{token}", response_class=HTMLResponse)
+    def request_page(request: Request, token: str) -> Response:
+        lookup_hash = hash_request_token(token, settings.secret_key)
+        with session_factory() as session:
+            recording_request = guest_service.find_active_request(session, lookup_hash)
+            session.commit()
+            if recording_request is None:
+                return guest_not_found()
+            title = recording_request.title or ""
+            speaker = recording_request.speaker_name or ""
+        return render_guest_page(
+            request,
+            kind="record",
+            token=token,
+            lookup_hash=lookup_hash,
+            title=title,
+            speaker_name=speaker,
+        )
+
+    @router.post("/record/{token}", response_class=HTMLResponse)
+    async def request_submit(
+        request: Request,
+        token: str,
+        file: UploadFile | None = None,
+        form_token: Annotated[str, Form()] = "",
+        title: Annotated[str, Form()] = "",
+        speaker_name: Annotated[str, Form()] = "",
+        note: Annotated[str, Form()] = "",
+    ) -> Response:
+        return await submit_guest_audio(
+            request,
+            kind="record",
+            token=token,
+            file=file,
+            form_token=form_token,
+            title=title,
+            speaker_name=speaker_name,
+            note=note,
+        )
+
+    @router.post("/record/{token}/phone", response_class=HTMLResponse)
+    async def request_phone(
+        request: Request, token: str, form_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        return await start_guest_phone(request, kind="record", token=token, form_token=form_token)
+
     # -- audio ---------------------------------------------------------------
 
     def render_audio_page(
@@ -854,10 +1149,38 @@ def create_ui_router(
         error: str | None = None,
     ) -> Response:
         with session_factory() as session:
+            expire_requests(session)
+            session.commit()
             assets = list(
                 session.execute(select(AudioAsset).order_by(AudioAsset.created_at.desc()))
                 .scalars().all()
             )
+            inbox_items = list(
+                session.execute(
+                    select(RecordingSubmission)
+                    .where(RecordingSubmission.status == RecordingSubmissionStatus.PENDING)
+                    .order_by(RecordingSubmission.created_at.desc())
+                ).scalars().all()
+            )
+            active_requests = list(
+                session.execute(
+                    select(RecordingRequest)
+                    .where(RecordingRequest.status == RecordingRequestStatus.ACTIVE)
+                    .order_by(RecordingRequest.created_at.desc())
+                ).scalars().all()
+            )
+            recent_inactive_requests = list(
+                session.execute(
+                    select(RecordingRequest)
+                    .where(RecordingRequest.status != RecordingRequestStatus.ACTIVE)
+                    .order_by(RecordingRequest.created_at.desc())
+                    .limit(20)
+                ).scalars().all()
+            )
+            recording_requests = active_requests + recent_inactive_requests
+            church = get_church(session)
+            standing_phone_enabled = bool(church and church.standing_phone_enabled)
+            dropbox_enabled = bool(church and church.dropbox_enabled)
             dialin_sessions: list[DialInRecordingSession] = []
             if settings.dialin_number:
                 now = datetime.now(UTC)
@@ -880,6 +1203,9 @@ def create_ui_router(
             session.expunge_all()
         for asset in assets:
             asset.play_url = build_signed_media_url(asset.id, settings)  # type: ignore[attr-defined]
+        for item in inbox_items:
+            token = sign_inbox_media_token(item.id, settings.secret_key)
+            item.play_url = f"/media/inbox/{item.id}?token={token}"  # type: ignore[attr-defined]
         return templates.TemplateResponse(
             request,
             "audio.html",
@@ -891,6 +1217,10 @@ def create_ui_router(
                 flash=flash,
                 dialin_number=settings.dialin_number,
                 dialin_sessions=dialin_sessions,
+                inbox_items=inbox_items,
+                recording_requests=recording_requests,
+                standing_phone_enabled=standing_phone_enabled,
+                dropbox_enabled=dropbox_enabled,
             ),
         )
 
@@ -963,6 +1293,219 @@ def create_ui_router(
             if row.status in (DialInSessionStatus.PENDING, DialInSessionStatus.RECORDING):
                 await dialin_service.cancel_session(session, row)
                 session.commit()
+        return redirect("/audio")
+
+    def validate_guest_control(
+        request: Request, csrf_token: str, *, admin_only: bool = False
+    ) -> User | Response:
+        try:
+            user = require_user(request)
+        except RedirectToLoginError:
+            return redirect("/login")
+        allowed = (
+            user.role == UserRole.ADMIN
+            if admin_only
+            else user.role in (UserRole.SENDER, UserRole.ADMIN)
+        )
+        if not allowed:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_send_blasts:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        return user
+
+    def ensure_church(session: Session) -> ChurchSettings:
+        church = get_church(session)
+        if church is None:
+            church = ChurchSettings(church_name="My Church")
+            session.add(church)
+            session.flush()
+        return church
+
+    @router.post("/audio/guest/standing-phone/rotate")
+    async def standing_phone_rotate(
+        request: Request, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token, admin_only=True)
+        if isinstance(result, Response):
+            return result
+        user = result
+        if not settings.dialin_number or dialin_service is None:
+            return Response(status_code=403, content="dial-in recording is not configured")
+        with session_factory() as session:
+            church = ensure_church(session)
+            old_standing_session_id = church.standing_phone_session_id
+            try:
+                code, standing_session_id = await dialin_service.rotate_standing_code(church)
+            except Exception:
+                return Response(status_code=503, content="could not register standing code")
+            church.standing_phone_enabled = True
+            church.standing_phone_code_hash = hash_standing_pin(code, settings.secret_key)
+            church.standing_phone_session_id = standing_session_id
+            try:
+                session.commit()
+            except Exception:
+                session.rollback()
+                await dialin_service.disable_standing_code(standing_session_id)
+                return Response(status_code=503, content="could not save standing code")
+            if old_standing_session_id and old_standing_session_id != standing_session_id:
+                await dialin_service.disable_standing_code(old_standing_session_id)
+        flash = (
+            f"Standing recording code {code[:3]}-{code[3:]} enabled for {settings.dialin_number}. "
+            "Save it now; it will not be shown again."
+        )
+        return render_audio_page(request, user, flash=flash)
+
+    @router.post("/audio/guest/standing-phone/disable")
+    async def standing_phone_disable(
+        request: Request, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token, admin_only=True)
+        if isinstance(result, Response):
+            return result
+        if dialin_service is None:
+            return Response(status_code=403, content="dial-in recording is not configured")
+        with session_factory() as session:
+            church = get_church(session)
+            if church is not None:
+                await dialin_service.disable_standing_code(church.standing_phone_session_id)
+                church.standing_phone_enabled = False
+                church.standing_phone_code_hash = None
+                church.standing_phone_session_id = None
+                session.commit()
+        return redirect("/audio")
+
+    @router.post("/audio/guest/dropbox/rotate")
+    async def dropbox_rotate(
+        request: Request, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token, admin_only=True)
+        if isinstance(result, Response):
+            return result
+        user = result
+        token = generate_guest_token()
+        with session_factory() as session:
+            church = ensure_church(session)
+            church.dropbox_enabled = True
+            church.dropbox_token_hash = hash_dropbox_token(token, settings.secret_key)
+            session.commit()
+        flash = (
+            f"Standing drop-box link enabled: {settings.base_url}/drop/{token} — "
+            "copy it now; it will not be shown again."
+        )
+        return render_audio_page(request, user, flash=flash)
+
+    @router.post("/audio/guest/dropbox/disable")
+    async def dropbox_disable(
+        request: Request, csrf_token: Annotated[str, Form()] = ""
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token, admin_only=True)
+        if isinstance(result, Response):
+            return result
+        with session_factory() as session:
+            church = get_church(session)
+            if church is not None:
+                church.dropbox_enabled = False
+                church.dropbox_token_hash = None
+                session.commit()
+        return redirect("/audio")
+
+    @router.post("/audio/guest/requests/create")
+    async def recording_request_create(
+        request: Request,
+        csrf_token: Annotated[str, Form()] = "",
+        title: Annotated[str, Form()] = "",
+        speaker_name: Annotated[str, Form()] = "",
+        ttl_hours: Annotated[int, Form()] = 24,
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token)
+        if isinstance(result, Response):
+            return result
+        user = result
+        if ttl_hours not in (24, 48, 72):
+            return Response(status_code=422, content="invalid TTL")
+        token = generate_guest_token()
+        row = RecordingRequest(
+            token_hash=hash_request_token(token, settings.secret_key),
+            title=title or None,
+            speaker_name=speaker_name or None,
+            expires_at=datetime.now(UTC) + timedelta(hours=ttl_hours),
+            created_by_id=user.id,
+        )
+        with session_factory() as session:
+            session.add(row)
+            session.commit()
+        flash = (
+            f"One-off recording link created: {settings.base_url}/record/{token} — "
+            "copy it now; it will not be shown again."
+        )
+        return render_audio_page(request, user, flash=flash)
+
+    @router.post("/audio/guest/requests/{request_id}/revoke")
+    async def recording_request_revoke(
+        request: Request,
+        request_id: str,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token)
+        if isinstance(result, Response):
+            return result
+        with session_factory() as session:
+            row = session.get(RecordingRequest, request_id)
+            if row is None:
+                return Response(status_code=404)
+            if row.status == RecordingRequestStatus.ACTIVE:
+                row.status = RecordingRequestStatus.REVOKED
+                row.revoked_at = datetime.now(UTC)
+                session.commit()
+        return redirect("/audio")
+
+    @router.post("/audio/inbox/{submission_id}/approve")
+    async def inbox_approve(
+        request: Request,
+        submission_id: str,
+        csrf_token: Annotated[str, Form()] = "",
+        title: Annotated[str, Form()] = "",
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token)
+        if isinstance(result, Response):
+            return result
+        user = result
+        with session_factory() as session:
+            row = session.get(RecordingSubmission, submission_id)
+            if row is None:
+                return Response(status_code=404)
+            if title.strip():
+                row.title = title.strip()[:255]
+            try:
+                guest_service.approve(session, row, user.id)
+            except GuestSubmissionError:
+                return Response(status_code=409, content="submission is not pending")
+            session.commit()
+        return redirect("/audio")
+
+    @router.post("/audio/inbox/{submission_id}/discard")
+    async def inbox_discard(
+        request: Request,
+        submission_id: str,
+        csrf_token: Annotated[str, Form()] = "",
+    ) -> Response:
+        result = validate_guest_control(request, csrf_token)
+        if isinstance(result, Response):
+            return result
+        user = result
+        with session_factory() as session:
+            row = session.get(RecordingSubmission, submission_id)
+            if row is None:
+                return Response(status_code=404)
+            try:
+                guest_service.discard(session, row, user.id)
+            except GuestSubmissionError:
+                return Response(status_code=409, content="submission is not pending")
+            session.commit()
         return redirect("/audio")
 
     async def _save_audio(
