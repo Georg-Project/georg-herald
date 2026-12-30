@@ -270,7 +270,9 @@ def signed_plivo_event(
 ) -> dict[str, Any]:
     body = urllib.parse.urlencode({"CallUUID": "call-1", "From": SYNTHETIC_PHONE}).encode()
     host = "wake.lambda-url.example.test"
-    url = f"https://{host}/plivo/answer?{query}"
+    url = f"https://{host}/plivo/answer"
+    if query:
+        url += f"?{query}"
     valid_signature = signature or plivo_signature(url, body, token, nonce)
     return event(
         "POST",
@@ -296,6 +298,42 @@ def test_plivo_configured_token_accepts_valid_v3_signature(
 
     assert result["statusCode"] == 200
     assert response_xml(result).find("Redirect") is not None
+
+
+def test_plivo_configured_token_accepts_documented_v3_separators(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "test-only-plivo-token"
+    nonce = "nonce-123"
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", token)
+    body = urllib.parse.urlencode({"CallUUID": "call-1", "From": SYNTHETIC_PHONE}).encode()
+    params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
+    base = "https://wake.lambda-url.example.test/plivo/answer?"
+    for key in sorted(params):
+        base += f"{key}{params[key]}"
+    base += f".{nonce}"
+    digest = hmac.new(token.encode(), base.encode(), hashlib.sha256).digest()
+    signature = base64.b64encode(digest).decode()
+    signed = signed_plivo_event(token, signature=signature, nonce=nonce, query="")
+
+    result = wake.lambda_handler(signed, None)
+
+    assert result["statusCode"] == 200
+    assert response_xml(result).find("Redirect") is not None
+
+
+def test_plivo_configured_token_accepts_comma_separated_signature_list(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "test-only-plivo-token"
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", token)
+    unsigned = signed_plivo_event(token)
+    valid_signature = unsigned["headers"]["x-plivo-signature-v3"]
+    unsigned["headers"]["x-plivo-signature-v3"] = f"other-signature, {valid_signature}"
+
+    result = wake.lambda_handler(unsigned, None)
+
+    assert result["statusCode"] == 200
 
 
 def test_plivo_configured_token_rejects_missing_signature(

@@ -261,30 +261,83 @@ def _request_url(event: Event) -> str:
     return url
 
 
+def _sign_plivo_base(base: str, token: str) -> str:
+    digest = hmac.new(token.encode(), base.encode(), hashlib.sha256).digest()
+    return base64.b64encode(digest).decode()
+
+
+def _canonical_plivo_v3_base(url: str, params: dict[str, list[str]]) -> str:
+    """Build Plivo's documented V3 POST base string, including separators."""
+    parsed = urllib.parse.urlsplit(url)
+    decoded_path = urllib.parse.unquote(parsed.path)
+    base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, decoded_path, "", ""))
+
+    query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    query_pairs = []
+    for key in sorted(query_params):
+        values = query_params[key]
+        query_pairs.append(f"{key}={values[0] if values else ''}")
+    query_string = "&".join(query_pairs)
+
+    if query_string:
+        base += f"?{query_string}"
+    elif params:
+        base += "?"
+    if query_string and params:
+        base += "."
+
+    for key in sorted(params):
+        for value in sorted(params[key]):
+            base += f"{key}{value}"
+    return base
+
+
 def _verify_plivo_signature(event: Event, body: bytes) -> bool:
     token = os.environ.get("PLIVO_AUTH_TOKEN", "")
     if not token:
         return True
     headers = {str(k).lower(): str(v) for k, v in (event.get("headers") or {}).items()}
-    signature = headers.get("x-plivo-signature-v3")
-    if not signature:
+    signature_header = headers.get("x-plivo-signature-v3")
+    if not signature_header:
         return False
     content_type = headers.get("content-type", "")
-    params: dict[str, str] = {}
+    params: dict[str, list[str]] = {}
     if body and "application/x-www-form-urlencoded" in content_type:
         try:
-            params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
+            pairs = urllib.parse.parse_qsl(body.decode(), keep_blank_values=True)
         except UnicodeDecodeError:
             return False
-    base = _request_url(event)
-    for key in sorted(params):
-        base += f"{key}{params[key]}"
+        for key, value in pairs:
+            params.setdefault(key, []).append(value)
+
+    url = _request_url(event)
     nonce = headers.get("x-plivo-signature-v3-nonce")
+    expected: list[str] = []
     if nonce is not None:
-        base += nonce
-    digest = hmac.new(token.encode(), base.encode(), hashlib.sha256).digest()
-    expected = base64.b64encode(digest).decode()
-    return hmac.compare_digest(expected, signature)
+        canonical_base = _canonical_plivo_v3_base(url, params) + f".{nonce}"
+        expected.append(_sign_plivo_base(canonical_base, token))
+
+        # Herald deployments originally used this legacy concatenation. Accept it
+        # for compatibility while also accepting Plivo's documented V3 separators.
+        legacy_base = url
+        legacy_params = {key: values[-1] for key, values in params.items() if values}
+        for key in sorted(legacy_params):
+            legacy_base += f"{key}{legacy_params[key]}"
+        legacy_base += nonce
+        expected.append(_sign_plivo_base(legacy_base, token))
+    else:
+        legacy_base = url
+        legacy_params = {key: values[-1] for key, values in params.items() if values}
+        for key in sorted(legacy_params):
+            legacy_base += f"{key}{legacy_params[key]}"
+        expected.append(_sign_plivo_base(legacy_base, token))
+
+    signatures = [part.strip() for part in signature_header.split(",")]
+    return any(
+        hmac.compare_digest(candidate, signature)
+        for candidate in expected
+        for signature in signatures
+    )
 
 
 def _plivo_self_url(event: Event, attempt: int, include_mode: bool = False) -> str:
