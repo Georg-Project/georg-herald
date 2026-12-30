@@ -118,7 +118,10 @@ def test_web_awake_redirects_to_safe_next_path(wake: Any, monkeypatch: pytest.Mo
     assert result["headers"]["Cache-Control"] == "no-store"
 
 
-@pytest.mark.parametrize("hostile", ["//evil.com", "https://evil.com", "\\\\evil.com"])
+@pytest.mark.parametrize(
+    "hostile",
+    ["//evil.com", "https://evil.com", "\\\\evil.com", "/\nevil.example"],
+)
 def test_web_open_redirects_are_sanitized_to_root(
     wake: Any, monkeypatch: pytest.MonkeyPatch, hostile: str
 ) -> None:

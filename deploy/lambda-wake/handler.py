@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import hmac
 import html
@@ -119,7 +118,8 @@ def _instance_state() -> str:
         for reservation in result.get("Reservations", []):
             for instance in reservation.get("Instances", []):
                 return str(instance.get("State", {}).get("Name", "unknown"))
-    except Exception:
+    except Exception as exc:
+        print("herald-wake describe_instances failed:", type(exc).__name__)
         return "unknown"
     return "unknown"
 
@@ -128,9 +128,11 @@ def _start_instance() -> None:
     instance_id = _instance_id()
     if not instance_id:
         return
-    # The waiting page retries safely; never expose operational details to callers.
-    with contextlib.suppress(Exception):
+    try:
         _ec2().start_instances(InstanceIds=[instance_id])
+    except Exception as exc:
+        # The waiting page retries safely; never expose operational details to callers.
+        print("herald-wake start_instances failed:", type(exc).__name__)
 
 
 def _query(event: Event) -> dict[str, list[str]]:
@@ -169,7 +171,13 @@ def _body(event: Event) -> bytes:
 
 
 def _safe_next_path(value: str) -> str:
-    if not value.startswith("/") or value.startswith("//") or "\\" in value:
+    has_control_character = any(ord(character) < 32 or ord(character) == 127 for character in value)
+    if (
+        not value.startswith("/")
+        or value.startswith("//")
+        or "\\" in value
+        or has_control_character
+    ):
         return "/"
     parsed = urllib.parse.urlsplit(value)
     if parsed.scheme or parsed.netloc:
