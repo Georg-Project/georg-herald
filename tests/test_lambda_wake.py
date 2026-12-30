@@ -1,0 +1,455 @@
+"""Unit and template-parity tests for the optional Lambda EC2 wake-up kit."""
+
+import base64
+import hashlib
+import hmac
+import importlib.util
+import json
+import re
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from _phones import SYNTHETIC_PHONE
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HANDLER_PATH = REPO_ROOT / "deploy" / "lambda-wake" / "handler.py"
+TEMPLATE_PATH = REPO_ROOT / "deploy" / "lambda-wake" / "template.yaml"
+POLICY_PATH = REPO_ROOT / "deploy" / "lambda-wake" / "iam-policy.json"
+
+spec = importlib.util.spec_from_file_location("lambda_wake_handler", HANDLER_PATH)
+assert spec is not None and spec.loader is not None
+lambda_wake = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = lambda_wake
+spec.loader.exec_module(lambda_wake)
+ORIGINAL_PROBE_HEALTHZ = lambda_wake._probe_healthz
+
+
+class FakeEC2:
+    def __init__(self, state: str = "stopped") -> None:
+        self.state = state
+        self.start_calls: list[list[str]] = []
+        self.describe_calls = 0
+
+    def describe_instances(self, InstanceIds: list[str]) -> dict[str, Any]:  # noqa: N802
+        self.describe_calls += 1
+        return {
+            "Reservations": [
+                {"Instances": [{"InstanceId": InstanceIds[0], "State": {"Name": self.state}}]}
+            ]
+        }
+
+    def start_instances(self, InstanceIds: list[str]) -> dict[str, Any]:  # noqa: N802
+        self.start_calls.append(InstanceIds)
+        self.state = "pending"
+        return {"StartingInstances": []}
+
+
+@pytest.fixture()
+def wake(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv("HERALD_BASE_URL", "https://herald.example.test")
+    monkeypatch.setenv("EC2_INSTANCE_ID", "i-0123456789abcdef0")
+    monkeypatch.delenv("PLIVO_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(lambda_wake, "_ec2_client", FakeEC2())
+    monkeypatch.setattr(lambda_wake, "_probe_healthz", lambda: False)
+    return lambda_wake
+
+
+def event(
+    method: str = "GET",
+    path: str = "/",
+    query: str = "",
+    body: bytes = b"",
+    host: str = "wake.lambda-url.example.test",
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    merged_headers = {"host": host, "x-forwarded-proto": "https", **(headers or {})}
+    return {
+        "version": "2.0",
+        "rawPath": path,
+        "rawQueryString": query,
+        "requestContext": {"http": {"method": method, "path": path}},
+        "headers": merged_headers,
+        "body": body.decode() if body else "",
+        "isBase64Encoded": False,
+    }
+
+
+def response_xml(response: dict[str, Any]) -> ET.Element:
+    assert response["headers"]["Content-Type"].startswith("application/xml")
+    return ET.fromstring(response["body"])
+
+
+def test_web_stopped_starts_instance_and_returns_waking_page(wake: Any) -> None:
+    result = wake.lambda_handler(event(query="next=/drop/abc"), None)
+
+    assert result["statusCode"] == 200
+    assert wake._ec2_client.start_calls == [["i-0123456789abcdef0"]]
+    assert result["headers"]["Cache-Control"] == "no-store"
+    assert "Waking up Herald" in result["body"]
+    assert 'http-equiv="refresh"' in result["body"]
+    assert 'searchParams.set("status", "1")' in result["body"]
+
+
+@pytest.mark.parametrize("state", ["pending", "running", "stopping"])
+def test_web_booting_or_stopping_never_duplicate_starts(wake: Any, state: str) -> None:
+    wake._ec2_client.state = state
+
+    result = wake.lambda_handler(event(), None)
+
+    assert result["statusCode"] == 200
+    assert wake._ec2_client.start_calls == []
+    assert "Waking up Herald" in result["body"]
+
+
+def test_web_awake_redirects_to_safe_next_path(wake: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wake, "_probe_healthz", lambda: True)
+
+    result = wake.lambda_handler(event(query="next=/drop/recording%3Ftoken%3Dabc"), None)
+
+    assert result["statusCode"] == 302
+    assert result["headers"]["Location"] == (
+        "https://herald.example.test/drop/recording?token=abc"
+    )
+    assert result["headers"]["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("hostile", ["//evil.com", "https://evil.com", "\\\\evil.com"])
+def test_web_open_redirects_are_sanitized_to_root(
+    wake: Any, monkeypatch: pytest.MonkeyPatch, hostile: str
+) -> None:
+    monkeypatch.setattr(wake, "_probe_healthz", lambda: True)
+    query = urllib.parse.urlencode({"next": hostile})
+
+    result = wake.lambda_handler(event(query=query), None)
+
+    assert result["statusCode"] == 302
+    assert result["headers"]["Location"] == "https://herald.example.test/"
+
+
+def test_status_json_reports_ready(wake: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wake, "_probe_healthz", lambda: True)
+
+    result = wake.lambda_handler(event(query="status=1"), None)
+
+    assert result["statusCode"] == 200
+    assert result["headers"]["Cache-Control"] == "no-store"
+    assert json.loads(result["body"]) == {"ready": True, "state": "ready"}
+
+
+@pytest.mark.parametrize("state", ["stopped", "pending", "stopping"])
+def test_status_json_reports_booting_states(wake: Any, state: str) -> None:
+    wake._ec2_client.state = state
+
+    result = wake.lambda_handler(event(query="status=1"), None)
+
+    assert json.loads(result["body"]) == {"ready": False, "state": state}
+
+
+def test_health_probe_uses_configured_timeout(wake: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+
+    class HealthyResponse:
+        status = 200
+
+        def __enter__(self) -> "HealthyResponse":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(request: Any, timeout: int) -> HealthyResponse:
+        calls["url"] = request.full_url
+        calls["timeout"] = timeout
+        return HealthyResponse()
+
+    monkeypatch.setenv("WAKE_HEALTHZ_TIMEOUT_SECONDS", "2")
+    monkeypatch.setattr(wake, "_probe_healthz", ORIGINAL_PROBE_HEALTHZ)
+    monkeypatch.setattr(wake.urllib.request, "urlopen", fake_urlopen)
+
+    assert wake._probe_healthz() is True
+    assert calls == {"url": "https://herald.example.test/healthz", "timeout": 2}
+
+
+def test_health_probe_failure_is_not_ready(wake: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing_urlopen(request: Any, timeout: int) -> None:
+        raise OSError("synthetic network failure")
+
+    monkeypatch.setattr(wake, "_probe_healthz", ORIGINAL_PROBE_HEALTHZ)
+    monkeypatch.setattr(wake.urllib.request, "urlopen", failing_urlopen)
+
+    assert wake._probe_healthz() is False
+
+
+def test_plivo_awake_immediately_redirects_to_herald(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wake, "_probe_healthz", lambda: True)
+
+    result = wake.lambda_handler(event("POST", "/plivo/answer"), None)
+    root = response_xml(result)
+
+    redirect = root.find("Redirect")
+    assert redirect is not None
+    assert redirect.attrib["method"] == "POST"
+    assert redirect.text == (
+        "https://herald.example.test/webhooks/plivo/voice/record/answer"
+    )
+    assert root.find("Speak") is None
+    assert root.find("Wait") is None
+
+
+def test_plivo_stopped_starts_and_holds_to_attempt_two(wake: Any) -> None:
+    result = wake.lambda_handler(event("POST", "/plivo/answer"), None)
+    root = response_xml(result)
+
+    assert wake._ec2_client.start_calls == [["i-0123456789abcdef0"]]
+    assert root.find("Speak") is not None
+    assert "Waking up your church's recording system" in (root.findtext("Speak") or "")
+    wait = root.find("Wait")
+    assert wait is not None and wait.attrib == {"length": "20"}
+    redirect = root.find("Redirect")
+    assert redirect is not None
+    assert redirect.text == "https://wake.lambda-url.example.test/plivo/answer?attempt=2"
+
+
+def test_plivo_attempt_two_waits_without_repeating_intro(wake: Any) -> None:
+    wake._ec2_client.state = "pending"
+
+    result = wake.lambda_handler(event("POST", "/plivo/answer", "attempt=2"), None)
+    root = response_xml(result)
+
+    assert wake._ec2_client.start_calls == []
+    assert root.find("Speak") is None
+    assert root.find("Wait") is not None
+    redirect = root.find("Redirect")
+    assert redirect is not None and redirect.text is not None
+    assert redirect.text.endswith("?attempt=3")
+
+
+def test_plivo_attempt_three_hangs_up_politely(wake: Any) -> None:
+    wake._ec2_client.state = "pending"
+
+    result = wake.lambda_handler(event("POST", "/plivo/answer", "attempt=3"), None)
+    root = response_xml(result)
+
+    assert wake._ec2_client.start_calls == []
+    assert "taking longer than expected" in (root.findtext("Speak") or "")
+    assert root.find("Hangup") is not None
+    assert root.find("Redirect") is None
+
+
+def plivo_signature(
+    url: str,
+    body: bytes,
+    token: str,
+    nonce: str,
+) -> str:
+    params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
+    base = url
+    for key in sorted(params):
+        base += f"{key}{params[key]}"
+    base += nonce
+    digest = hmac.new(token.encode(), base.encode(), hashlib.sha256).digest()
+    return base64.b64encode(digest).decode()
+
+
+def signed_plivo_event(
+    token: str,
+    *,
+    signature: str | None = None,
+    nonce: str = "nonce-123",
+    query: str = "attempt=1",
+) -> dict[str, Any]:
+    body = urllib.parse.urlencode({"CallUUID": "call-1", "From": SYNTHETIC_PHONE}).encode()
+    host = "wake.lambda-url.example.test"
+    url = f"https://{host}/plivo/answer?{query}"
+    valid_signature = signature or plivo_signature(url, body, token, nonce)
+    return event(
+        "POST",
+        "/plivo/answer",
+        query,
+        body,
+        host,
+        {
+            "content-type": "application/x-www-form-urlencoded",
+            "x-plivo-signature-v3": valid_signature,
+            "x-plivo-signature-v3-nonce": nonce,
+        },
+    )
+
+
+def test_plivo_configured_token_accepts_valid_v3_signature(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "test-only-plivo-token"
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", token)
+
+    result = wake.lambda_handler(signed_plivo_event(token), None)
+
+    assert result["statusCode"] == 200
+    assert response_xml(result).find("Redirect") is not None
+
+
+def test_plivo_configured_token_rejects_missing_signature(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", "test-only-plivo-token")
+
+    result = wake.lambda_handler(event("POST", "/plivo/answer"), None)
+
+    assert result["statusCode"] == 403
+
+
+def test_plivo_configured_token_rejects_bad_signature(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "test-only-plivo-token"
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", token)
+    forged = signed_plivo_event(token, signature="bad-signature")
+
+    result = wake.lambda_handler(forged, None)
+
+    assert result["statusCode"] == 403
+
+
+def test_plivo_mode_query_uses_plivo_flow(wake: Any) -> None:
+    result = wake.lambda_handler(event("POST", "/", "mode=plivo"), None)
+    root = response_xml(result)
+
+    assert root.tag == "Response"
+    redirect = root.find("Redirect")
+    assert redirect is not None
+    assert redirect.text == "https://wake.lambda-url.example.test/?mode=plivo&attempt=2"
+
+
+def test_plivo_invalid_or_negative_attempt_restarts_at_first_attempt(wake: Any) -> None:
+    for attempt in ("not-a-number", "-2"):
+        result = wake.lambda_handler(event("POST", "/plivo/answer", f"attempt={attempt}"), None)
+        redirect = response_xml(result).find("Redirect")
+
+        assert redirect is not None
+        assert redirect.text is not None and redirect.text.endswith("?attempt=2")
+
+
+def test_configured_wait_and_health_timeout_are_bounded(wake: Any, monkeypatch) -> None:
+    monkeypatch.setenv("WAKE_PLIVO_WAIT_SECONDS", "17")
+    monkeypatch.setenv("WAKE_HEALTHZ_TIMEOUT_SECONDS", "not-an-int")
+
+    assert wake._env_int("WAKE_PLIVO_WAIT_SECONDS", 20) == 17
+    assert wake._env_int("WAKE_HEALTHZ_TIMEOUT_SECONDS", 3) == 3
+
+
+def handler_env_names() -> set[str]:
+    source = HANDLER_PATH.read_text()
+    direct = re.findall(r'os\.environ\.get\("([A-Z0-9_]+)"', source)
+    through_helper = re.findall(r'_env_int\("([A-Z0-9_]+)"', source)
+    return set(direct + through_helper)
+
+
+def validate_wake_template(template: str) -> list[str]:
+    errors: list[str] = []
+    start_match = re.search(
+        r"Action:\s*ec2:StartInstances\s*\n\s*Resource:\s*(.+)",
+        template,
+    )
+    if start_match is None:
+        errors.append("missing scoped ec2:StartInstances statement")
+    else:
+        resource = start_match.group(1)
+        if resource.strip() == "'*'" or resource.strip() == "*":
+            errors.append("ec2:StartInstances must not use wildcard resource")
+        if "instance/${InstanceId}" not in resource:
+            errors.append("ec2:StartInstances must scope to the InstanceId instance ARN")
+
+    for env_name in handler_env_names():
+        if f"{env_name}:" not in template:
+            errors.append(f"template missing environment variable {env_name}")
+    if "Runtime: python3.12" not in template:
+        errors.append("template must use Python 3.12")
+    if "Code: handler.py" not in template:
+        errors.append("template must package handler.py as the function artifact")
+    if "AuthType: NONE" not in template:
+        errors.append("template must create a public Function URL")
+    return errors
+
+
+def validate_iam_policy(policy: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    start_statements = []
+    for statement in policy.get("Statement", []):
+        actions = statement.get("Action", [])
+        if isinstance(actions, str):
+            actions = [actions]
+        if "ec2:StartInstances" in actions:
+            start_statements.append(statement)
+    if not start_statements:
+        return ["missing ec2:StartInstances statement"]
+    for statement in start_statements:
+        resource = str(statement.get("Resource", ""))
+        if resource == "*":
+            errors.append("ec2:StartInstances must not use wildcard resource")
+        if not resource.startswith("arn:aws:ec2:REGION:ACCOUNT_ID:instance/INSTANCE_ID"):
+            errors.append("ec2:StartInstances must use the placeholder instance ARN")
+    return errors
+
+
+def test_cloudformation_template_scopes_start_and_matches_handler_env() -> None:
+    assert validate_wake_template(TEMPLATE_PATH.read_text()) == []
+
+
+def test_cloudformation_template_exposes_plivo_answer_output() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    assert "PlivoAnswerUrl:" in template
+    assert "plivo/answer" in template
+    assert "FunctionName: herald-wake" in template
+
+
+def test_manual_iam_policy_scopes_start_to_placeholder_instance() -> None:
+    assert validate_iam_policy(json.loads(POLICY_PATH.read_text())) == []
+
+
+def test_template_wildcard_start_drift_is_caught() -> None:
+    drifted = TEMPLATE_PATH.read_text().replace(
+        "Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}'",
+        "Resource: '*'",
+        1,
+    )
+
+    errors = validate_wake_template(drifted)
+
+    assert any("wildcard" in error for error in errors)
+
+
+def test_template_missing_env_var_drift_is_caught() -> None:
+    drifted = TEMPLATE_PATH.read_text().replace(
+        "          HERALD_BASE_URL: !Ref HeraldBaseUrl\n", ""
+    )
+
+    errors = validate_wake_template(drifted)
+
+    assert any("HERALD_BASE_URL" in error for error in errors)
+
+
+def test_template_missing_timeout_env_var_drift_is_caught() -> None:
+    drifted = TEMPLATE_PATH.read_text().replace(
+        "          WAKE_HEALTHZ_TIMEOUT_SECONDS: !Ref WakeHealthzTimeoutSeconds\n", ""
+    )
+
+    errors = validate_wake_template(drifted)
+
+    assert any("WAKE_HEALTHZ_TIMEOUT_SECONDS" in error for error in errors)
+
+
+def test_manual_policy_wildcard_start_drift_is_caught() -> None:
+    policy = json.loads(POLICY_PATH.read_text())
+    policy["Statement"][0]["Resource"] = "*"
+
+    errors = validate_iam_policy(policy)
+
+    assert any("wildcard" in error for error in errors)
