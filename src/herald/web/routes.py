@@ -881,6 +881,18 @@ def create_ui_router(
                         pass
                 return redirect("/settings")
 
+            existing_caller = (
+                decrypt_or_none(church.default_caller_id) if church_preexists else None
+            )
+            submitted_church_phone = (
+                normalize_phone(church_phone_number) if church_phone_number.strip() else None
+            )
+            submitted_default_caller = (
+                normalize_phone(default_caller_id) if default_caller_id.strip() else None
+            )
+            submitted_verify_number = (
+                normalize_phone(verify_number) if verify_number.strip() else None
+            )
             # action == "save"
             if oidc_recovery_mode and (
                 not church_preexists
@@ -901,9 +913,19 @@ def create_ui_router(
                     telnyx_connection_id.strip()
                     and telnyx_connection_id.strip() != (church.telnyx_connection_id or "")
                 )
-                or default_caller_id.strip()
+                or (
+                    church_phone_number.strip()
+                    and (existing_caller is None or submitted_church_phone != existing_caller)
+                )
+                or (
+                    default_caller_id.strip()
+                    and (existing_caller is None or submitted_default_caller != existing_caller)
+                )
                 or sms_from_number.strip()
-                or verify_number.strip()
+                or (
+                    verify_number.strip()
+                    and (existing_caller is None or submitted_verify_number != existing_caller)
+                )
                 or verify_otp.strip()
             ):
                 return Response(
