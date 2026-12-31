@@ -1659,3 +1659,52 @@ async def test_autoconfigure_rerun_updates_stale_default_voice_url() -> None:
     assert texml_patches[-1]["voice_url"] == (
         "https://new-host.example.org/webhooks/telnyx/voice/record/answer"
     )
+
+
+def test_settings_autoconfigure_failed_key_does_not_replace_working_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Submitting a rejected replacement API key must leave working saved
+    Telnyx credentials untouched."""
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.telnyx_api_key_enc = box.encrypt("working-api-key")
+        church.telnyx_public_key_enc = box.encrypt("working-public-key")
+        church.telnyx_connection_id = "working-cc-id"
+        session.commit()
+
+    login_admin(client)
+    failing_client, _ = autoconfigure_transport(fail_status=401)
+    real_client_cls = httpx.AsyncClient
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return failing_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "telnyx_api_key": "bad-replacement-key",
+            "telnyx_public_key": "bad-replacement-public-key",
+            "autoconfigure_did": "+15125550199",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    assert "auto-configure failed" in response.text
+    assert "+15125550199" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_api_key_enc is not None
+        assert box.decrypt(church.telnyx_api_key_enc) == "working-api-key"
+        assert church.telnyx_public_key_enc is not None
+        assert box.decrypt(church.telnyx_public_key_enc) == "working-public-key"
+        assert church.telnyx_connection_id == "working-cc-id"

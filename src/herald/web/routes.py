@@ -1009,22 +1009,13 @@ def create_ui_router(
             TelnyxAutoconfigureError,
         )
 
+        submitted_api_key = telnyx_api_key.strip()
+        submitted_public_key = telnyx_public_key.strip()
+
         with session_factory() as session:
             church = get_church(session)
-            if (telnyx_api_key.strip() or telnyx_public_key.strip()) and church is None:
-                church = ChurchSettings(church_name="My Church")
-                session.add(church)
-            creds_updated = False
-            if church is not None and telnyx_api_key.strip():
-                church.telnyx_api_key_enc = box.encrypt(telnyx_api_key.strip())
-                creds_updated = True
-            if church is not None and telnyx_public_key.strip():
-                church.telnyx_public_key_enc = box.encrypt(telnyx_public_key.strip())
-                creds_updated = True
-            if creds_updated:
-                session.commit()
-            api_key: str | None = None
-            if church is not None and church.telnyx_api_key_enc:
+            api_key: str | None = submitted_api_key or None
+            if api_key is None and church is not None and church.telnyx_api_key_enc:
                 try:
                     api_key = box.decrypt(church.telnyx_api_key_enc)
                 except Exception:
@@ -1056,11 +1047,17 @@ def create_ui_router(
                 )
             finally:
                 await provider.aclose()
-            if church is not None:
-                church.telnyx_connection_id = result.call_control_application_id
-                if result.public_key and not telnyx_public_key.strip():
-                    church.telnyx_public_key_enc = box.encrypt(result.public_key)
-                session.commit()
+            if church is None:
+                church = ChurchSettings(church_name="My Church")
+                session.add(church)
+            if submitted_api_key:
+                church.telnyx_api_key_enc = box.encrypt(submitted_api_key)
+            if submitted_public_key:
+                church.telnyx_public_key_enc = box.encrypt(submitted_public_key)
+            elif result.public_key:
+                church.telnyx_public_key_enc = box.encrypt(result.public_key)
+            church.telnyx_connection_id = result.call_control_application_id
+            session.commit()
         verb_cc = "created" if result.call_control_application_created else "updated"
         verb_texml = "created" if result.texml_application_created else "updated"
         message = (
