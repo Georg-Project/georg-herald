@@ -125,7 +125,8 @@ def _test_call_provider_error(exc: httpx.HTTPStatusError, church: Any) -> str:
     if status == 401:
         return (
             "Telephony credentials were rejected (401). "
-            "Check your API key under Settings → Telephony & Caller ID."
+            "An administrator needs to check the provider credentials under "
+            "Settings → Telephony & Caller ID."
         )
     if (
         status == 403
@@ -134,8 +135,8 @@ def _test_call_provider_error(exc: httpx.HTTPStatusError, church: Any) -> str:
     ):
         return (
             f"Test call rejected by telephony provider (403{suffix}). "
-            "Your church Caller ID hasn't been verified yet — verify it under "
-            "Settings → Telephony & Caller ID → Voice caller ID."
+            "Your church Caller ID hasn't been verified yet — an administrator "
+            "needs to verify it under Settings → Telephony & Caller ID → Voice caller ID."
         )
     return f"Test call failed ({status}: {detail or 'provider error'})."
 
@@ -2081,10 +2082,13 @@ def create_ui_router(
             asset = session.get(AudioAsset, asset_id)
             if asset is None:
                 return Response(status_code=404)
+            if normalize_phone(to_number) is None:
+                return Response(status_code=422, content="invalid destination number")
             if not caller:
                 return audio_error(
-                    "No Caller ID is configured yet. Set up and verify your church "
-                    "phone number under Settings → Telephony & Caller ID."
+                    "No Caller ID is configured yet. An administrator needs to set up "
+                    "and verify the church phone number under "
+                    "Settings → Telephony & Caller ID."
                 )
             try:
                 await orchestrator.send_test_message(

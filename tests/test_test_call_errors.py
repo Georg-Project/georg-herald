@@ -198,6 +198,22 @@ def test_missing_caller_id_shows_setup_message_without_provider_call(env) -> Non
     assert len(telephony.calls) == 0
 
 
+def test_invalid_destination_still_422_without_caller_id(env) -> None:
+    _s, _a, client, telephony, factory = env
+    login_admin(client)
+    asset_id = upload_asset(client, factory)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        church.default_caller_id = None
+        session.commit()
+    response = client.post(
+        f"/audio/{asset_id}/test-call",
+        data={"csrf_token": csrf(client), "to_number": "not-a-number"},
+    )
+    assert response.status_code == 422
+    assert len(telephony.calls) == 0
+
+
 def test_runtime_error_shows_friendly_banner(env) -> None:
     _s, _a, client, telephony, factory = env
     login_admin(client)
