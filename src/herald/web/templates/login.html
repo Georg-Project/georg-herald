@@ -14,7 +14,7 @@
   </form>
   {% if oidc_enabled %}
   <div class="actions" style="margin-top:.5rem;">
-    <a class="btn secondary" href="/auth/oidc/login">{{ oidc_button_label }}</a>
+    <a class="btn secondary" href="/auth/oidc/login" hx-boost="false">{{ oidc_button_label }}</a>
   </div>
   {% endif %}
 </div>
