@@ -418,3 +418,119 @@ def test_dashboard_has_no_onboarding_checklist(env) -> None:
     assert page.status_code == 200
     assert "Day-1 setup checklist" not in page.text
     assert "onboarding" not in page.text.lower()
+
+
+# -- regression tests for review findings --------------------------------------
+
+
+def test_plivo_church_is_ready_without_telnyx_verification(env) -> None:
+    """Legacy Plivo churches use Plivo-owned numbers; there is no Telnyx
+    verification step, so a configured Plivo church unlocks the app."""
+    box = SecretBox(SECRET)
+    with env[4]() as session:
+        session.add(
+            ChurchSettings(
+                church_name="Plivo Church",
+                telephony_provider="plivo",
+                plivo_auth_id_enc=box.encrypt("plivo-auth-id"),
+                plivo_auth_token_enc=box.encrypt("plivo-auth-token"),
+                default_caller_id=box.encrypt(CALLER),
+                caller_id_attestation=CallerIdAttestation.UNKNOWN,
+            )
+        )
+        session.commit()
+    _s, _a, client, _t, _f = env
+    login_admin(client)
+    response = client.get("/")
+    assert response.status_code == 200
+
+
+def test_save_without_church_phone_never_purchases_number(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key-only save must not buy an arbitrary US number: without the church
+    phone number there is no area-code reference for the purchase."""
+    _s, _a, client, _t, _f = env
+    login_admin(client)
+    requests = patch_telnyx_api(monkeypatch, existing=False, with_did=False)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "telephony",
+            "telephony_provider": "telnyx",
+            "telnyx_api_key": "fresh-key",
+        },
+    )
+    assert response.status_code == 200
+    assert "church phone number" in response.text
+    assert not any(
+        r.url.path == "/v2/number_orders" and r.method == "POST" for r in requests
+    )
+
+
+def test_replacement_api_key_resets_verification(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rotated Telnyx key means a different account: a previously verified
+    caller ID must be re-checked (and re-verified) against the new account."""
+    _s, _a, client, _t, factory = env
+    configure_church(factory, verified=True)
+    login_admin(client)
+    patch_telnyx_api(monkeypatch, existing=True, with_did=True)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "telephony",
+            "telnyx_api_key": "rotated-key",
+            "did_choice": "+12025550143",
+        },
+    )
+    assert response.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        # The new account's Verified Numbers list does not include the caller,
+        # so the church falls back to the verification step.
+        assert church.caller_id_attestation == CallerIdAttestation.UNKNOWN
+
+
+def test_caller_only_change_skips_reprovisioning(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing only the church phone number on a fully configured installation
+    re-checks Verified Numbers without re-running full provisioning, so a
+    manually chosen connection is preserved."""
+    _s, _a, client, _t, factory = env
+    configure_church(factory, verified=True)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        church.telnyx_connection_id = "conn-manual"
+        session.commit()
+    login_admin(client)
+    requests = patch_telnyx_api(monkeypatch, existing=True, with_did=True)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "telephony",
+            "church_phone_number": "512-555-0100",
+        },
+    )
+    assert response.status_code == 303
+    # Verified Numbers was consulted...
+    assert any(r.url.path == "/v2/verified_numbers" for r in requests)
+    # ...but no re-provisioning writes happened.
+    assert not any(
+        r.method == "POST"
+        and r.url.path in ("/v2/call_control_applications", "/v2/outbound_voice_profiles")
+        for r in requests
+    )
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.telnyx_connection_id == "conn-manual"
+        # The new number is not on the account's Verified Numbers list.
+        assert church.caller_id_attestation == CallerIdAttestation.UNKNOWN

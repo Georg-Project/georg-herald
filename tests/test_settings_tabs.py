@@ -260,6 +260,7 @@ def test_telephony_tab_save_preserves_general_and_oidc(
             "tab": "telephony",
             "telephony_provider": "telnyx",
             "telnyx_api_key": "fresh-key",
+            "church_phone_number": "+12025550142",
         },
     )
     assert response.status_code == 303

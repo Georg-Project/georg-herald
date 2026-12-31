@@ -574,6 +574,10 @@ def create_ui_router(
             )
         if not configured:
             return "unconfigured"
+        if (church.telephony_provider or "telnyx") == "plivo":
+            # Caller-ID verification is a Telnyx-only flow; Plivo churches use
+            # Plivo-owned numbers and have no verification step to complete.
+            return "ready"
         if church.caller_id_attestation == CallerIdAttestation.UNKNOWN:
             return "unverified"
         return "ready"
@@ -837,7 +841,7 @@ def create_ui_router(
                 return redirect(f"/settings?tab={tab_key}")
             return redirect("/settings")
 
-        if oidc_recovery_mode and tab_key in ("general", "telephony"):
+        if oidc_recovery_mode and tab_key in ("general", "telephony", "advanced"):
             return Response(
                 status_code=403,
                 content="entitlement recovery permits OIDC settings only",
@@ -982,6 +986,8 @@ def create_ui_router(
                     and (existing_caller is None or submitted_default_caller != existing_caller)
                 )
                 or sms_from_number.strip()
+                or manual_dialin_number.strip()
+                or telnyx_public_key.strip()
                 or (
                     verify_number.strip()
                     and (existing_caller is None or submitted_verify_number != existing_caller)
@@ -1112,13 +1118,29 @@ def create_ui_router(
             # Numbers). A submitted replacement key that fails validation is
             # never persisted, so a working saved key cannot be clobbered.
             should_autoconfigure = False
+            lightweight_recheck = False
             if apply_telephony and action == "save" and not staying_on_plivo:
                 have_key = bool(submitted_telnyx_key) or bool(church.telnyx_api_key_enc)
                 needs_configure = bool(submitted_telnyx_key) or not (
                     (church.telnyx_connection_id or "").strip()
                     and church.telnyx_dialin_number_enc
                 )
-                should_autoconfigure = have_key and (needs_configure or caller_changed)
+                confirm_selection = bool(did_choice.strip())
+                should_autoconfigure = have_key and (
+                    needs_configure or caller_changed or confirm_selection
+                )
+                # When only the church phone number changed and Telnyx is fully
+                # configured, skip full re-provisioning (which would replace a
+                # manually chosen connection) and just re-check Verified Numbers.
+                lightweight_recheck = bool(
+                    should_autoconfigure
+                    and caller_changed
+                    and not needs_configure
+                    and not confirm_selection
+                    and not manual_dialin_number.strip()
+                )
+        if should_autoconfigure and lightweight_recheck:
+            return await recheck_caller_id_verification(request)
         if should_autoconfigure:
             return await run_telnyx_autoconfigure(
                 request,
@@ -1131,6 +1153,38 @@ def create_ui_router(
                 did_choice=did_choice,
             )
         return save_redirect()
+
+    async def recheck_caller_id_verification(request: Request) -> Response:
+        """Re-check only the Verified Numbers list after the church phone
+        number changed on an already-configured Telnyx installation."""
+        import urllib.parse
+
+        from herald.providers.telnyx import ByoTelnyxProvider
+
+        with session_factory() as session:
+            church = get_church(session)
+            caller = decrypt_or_none(church.default_caller_id) if church is not None else None
+            api_key = (
+                decrypt_or_none(church.telnyx_api_key_enc) if church is not None else None
+            )
+            if church is None or not api_key or not caller:
+                return redirect("/settings?tab=telephony")
+            provider = ByoTelnyxProvider(api_key, church.telnyx_connection_id or "")
+            try:
+                verified = await provider.is_number_verified(caller)
+            finally:
+                await provider.aclose()
+            if verified:
+                church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
+                session.commit()
+                message = (
+                    "Church phone number saved and already verified on your Telnyx account."
+                )
+            else:
+                message = (
+                    "Church phone number saved. Verify it below before sending calls."
+                )
+            return redirect(f"/settings?tab=telephony&flash={urllib.parse.quote(message)}")
 
     async def run_telnyx_autoconfigure(
         request: Request,
@@ -1245,6 +1299,13 @@ def create_ui_router(
                 church = ChurchSettings(church_name="My Church")
                 session.add(church)
             if submitted_api_key:
+                previous_key = (
+                    decrypt_or_none(church.telnyx_api_key_enc)
+                    if church.telnyx_api_key_enc
+                    else None
+                )
+                if previous_key != submitted_api_key:
+                    church.caller_id_attestation = CallerIdAttestation.UNKNOWN
                 church.telnyx_api_key_enc = box.encrypt(submitted_api_key)
             if submitted_public_key:
                 church.telnyx_public_key_enc = box.encrypt(submitted_public_key)
@@ -1296,6 +1357,11 @@ def create_ui_router(
                         if await provider.has_pending_number_order(result.texml_application_id):
                             did_order_pending = True
                         else:
+                            if reference_number is None:
+                                raise TelnyxAutoconfigureError(
+                                    "Enter your church phone number so Herald can choose "
+                                    "a nearby local dial-in number."
+                                )
                             closest = await provider.find_closest_available_number(reference_number)
                             if closest is None:
                                 raise TelnyxAutoconfigureError(
