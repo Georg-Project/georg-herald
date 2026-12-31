@@ -166,6 +166,50 @@ curl -fsS http://localhost:8000/healthz
 
 A host is safe only when no non-stale blast has `QUEUED`, `DIALING`, `ANSWERED`, or `VOICEMAIL_RESTARTED` recipients. Work older than `HERALD_IDLE_SANITY_TIMEOUT_MINUTES` is reported as wedged but does not hold the host awake forever. `deploy/idle-watchdog.sh`, `deploy/herald-idle-watchdog.service`, and `deploy/herald-idle-watchdog.timer` are reference implementations only: they are off unless the operator deliberately installs them and sets `HERALD_IDLE_SHUTDOWN_COMMAND`.
 
+### On-demand EC2 wake-up (AWS Lambda)
+
+`deploy/lambda-wake/` is an optional companion to the idle watchdog. It lets a small AWS Lambda keep the EC2 host stopped while idle, start it when a visitor or inbound Plivo call arrives, and redirect the request to Herald once `/healthz` returns `200`. This can reduce an always-idle small instance from roughly $20/month to roughly $2–$3/month, depending on instance type and storage.
+
+Pair it with the reference watchdog by configuring the host shutdown command explicitly, for example:
+
+```bash
+HERALD_IDLE_SHUTDOWN_COMMAND="systemctl poweroff"
+```
+
+Deploy the CloudFormation stack from the wake-kit directory. Replace only the example parameter values; do not commit real IDs, domains, or tokens:
+
+```bash
+cd deploy/lambda-wake
+aws cloudformation package \
+  --template-file template.yaml \
+  --s3-bucket REPLACE-WITH-DEPLOYMENT-ARTIFACT-BUCKET \
+  --output-template-file packaged-template.yaml
+aws cloudformation deploy \
+  --template-file packaged-template.yaml \
+  --stack-name herald-wake \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    InstanceId=i-EXAMPLE \
+    HeraldBaseUrl=https://herald.example.org \
+    PlivoAuthToken=replace-with-token-or-omit
+```
+
+The package step uploads the local `handler.py` artifact; the generated `packaged-template.yaml` can alternatively be uploaded in the AWS CloudFormation Console with the same parameter values. Do not commit the generated packaged template because it contains account-specific artifact locations. The template creates a Python 3.12 function, a public Lambda Function URL, and a least-privilege role. `ec2:StartInstances` is scoped to the single instance ARN; read-only `ec2:DescribeInstances` requires wildcard resource scope because EC2 does not support instance-scoped describe permissions. Operators creating the function manually can adapt `deploy/lambda-wake/iam-policy.json` and upload a zip containing only `handler.py`.
+
+Runtime configuration is environment-based:
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `EC2_INSTANCE_ID` | EC2 instance to inspect and start | required |
+| `HERALD_BASE_URL` | Public Herald HTTPS base URL, without a trailing slash | required |
+| `PLIVO_AUTH_TOKEN` | Optional token enabling fail-closed Plivo V3 signature verification | unset |
+| `WAKE_HEALTHZ_TIMEOUT_SECONDS` | `/healthz` probe timeout | `3` |
+| `WAKE_PLIVO_WAIT_SECONDS` | Plivo hold interval between wake checks | `20` |
+
+For web access, send users to the Function URL with an optional relative `next` path, for example `?next=/drop/example`. The endpoint refuses absolute or protocol-relative redirect targets. For a BYO Plivo DID, configure the answer URL as the stack's `PlivoAnswerUrl` output (`<function-url>/plivo/answer`) with the `POST` method. While the host boots, the caller hears a short hold message and is redirected through bounded retry attempts; after repeated failures they are asked to hang up and try again later.
+
+A stopped EC2 instance does not keep its public IPv4 address. An Elastic IP preserves it but costs about $3.65/month even while stopped at current AWS pricing, partially offsetting the savings. Prefer either a free Cloudflare Tunnel (`cloudflared`) started on boot or a boot-time dynamic DNS update, then set `HERALD_BASE_URL` to that stable public HTTPS name.
+
 ### Reference idle watchdog
 
 Install on the host (not in the container):

@@ -1,0 +1,116 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional on-demand wake-up endpoint for a self-hosted Herald EC2 instance.
+
+Parameters:
+  InstanceId:
+    Type: String
+    AllowedPattern: '^i-[0-9a-f]+$'
+    Description: EC2 instance ID running Herald.
+  HeraldBaseUrl:
+    Type: String
+    Description: Public HTTPS base URL for Herald, without a trailing slash.
+  PlivoAuthToken:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Optional Plivo auth token used to verify inbound answer-webhook signatures.
+  WakeHealthzTimeoutSeconds:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+  WakePlivoWaitSeconds:
+    Type: Number
+    Default: 20
+    MinValue: 5
+    MaxValue: 55
+
+Resources:
+  WakeExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: herald-wake-ec2-and-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StartOnlyTheHeraldInstance
+                Effect: Allow
+                Action: ec2:StartInstances
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}'
+              - Sid: ReadOnlyInstanceState
+                Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: '*'
+              - Sid: LambdaExecutionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/herald-wake:*'
+
+  WakeFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: herald-wake
+      Description: Wake a stopped self-hosted Herald EC2 instance for web visitors and Plivo calls.
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt WakeExecutionRole.Arn
+      Timeout: 15
+      MemorySize: 128
+      # Local artifact reference. `aws cloudformation package` zips this file
+      # into the deployment artifact uploaded to S3.
+      Code: handler.py
+      Environment:
+        Variables:
+          EC2_INSTANCE_ID: !Ref InstanceId
+          HERALD_BASE_URL: !Ref HeraldBaseUrl
+          PLIVO_AUTH_TOKEN: !Ref PlivoAuthToken
+          WAKE_HEALTHZ_TIMEOUT_SECONDS: !Ref WakeHealthzTimeoutSeconds
+          WAKE_PLIVO_WAIT_SECONDS: !Ref WakePlivoWaitSeconds
+
+  WakeFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref WakeFunction
+      AuthType: NONE
+      Cors:
+        AllowMethods:
+          - GET
+          - POST
+        AllowOrigins:
+          - '*'
+
+  WakeFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref WakeFunction
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+      InvokedViaFunctionUrl: true
+
+  WakeFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WakeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  WakeFunctionUrl:
+    Description: Public wake-up URL. Use this for guest access or append /plivo/answer for Plivo.
+    Value: !GetAtt WakeFunctionUrl.FunctionUrl
+  PlivoAnswerUrl:
+    Description: URL to configure as the BYO Plivo DID answer URL.
+    Value: !Sub '${WakeFunctionUrl.FunctionUrl}plivo/answer'
