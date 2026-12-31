@@ -252,15 +252,17 @@ def test_settings_save_encrypts_credentials_and_never_echoes(env) -> None:
         box = SecretBox(SECRET)
         assert box.decrypt(church.plivo_auth_token_enc) == auth_token
 
-    page = client.get("/settings")
+    page = client.get("/settings?tab=telephony")
     assert page.status_code == 200
     # Never echoed back into HTML.
     assert auth_token not in page.text
     assert auth_id not in page.text
     assert "Configured" in page.text
     assert "Unconfigured" in page.text  # 10DLC badge
-    # Realm stub card present.
-    assert "Awaiting ACS Realm partner API credentials" in page.text
+    # Realm stub card present on the integrations tab.
+    integrations = client.get("/settings?tab=integrations")
+    assert integrations.status_code == 200
+    assert "Awaiting ACS Realm partner API credentials" in integrations.text
 
 
 def test_settings_10dlc_check_button(env) -> None:

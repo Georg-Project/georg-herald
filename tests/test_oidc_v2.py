@@ -738,7 +738,7 @@ def test_settings_ui_persists_oidc_with_encrypted_secret(tmp_path: Path) -> None
             SecretBox(SECRET).decrypt(church.oidc_client_secret_enc) == "super-secret-client-value"
         )
 
-    rendered = client.get("/settings")
+    rendered = client.get("/settings?tab=oidc")
     assert rendered.status_code == 200
     assert "Single Sign-On (OIDC)" in rendered.text
     assert "http://herald.test/auth/oidc/callback" in rendered.text

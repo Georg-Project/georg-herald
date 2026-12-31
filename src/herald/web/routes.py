@@ -633,11 +633,17 @@ def create_ui_router(
 
     # -- settings ------------------------------------------------------------
 
+    settings_tabs = ("general", "telephony", "oidc", "integrations")
+
+    def normalize_settings_tab(value: str | None) -> str:
+        return value if value in settings_tabs else "general"
+
     def render_settings_page(
         request: Request,
         user: User,
         *,
         flash: str | None = None,
+        active_tab: str = "general",
         autoconfigure_did: str = "",
         autoconfigure_answer_url: str = "",
         default_caller_id_input: str = "",
@@ -706,6 +712,7 @@ def create_ui_router(
                 "verification_id": request.cookies.get("herald_cid_verification"),  # vid|number
                 "error": None,
                 "flash": flash,
+                "active_tab": normalize_settings_tab(active_tab),
             }
             if church is not None:
                 caller = remembered_caller
@@ -721,20 +728,25 @@ def create_ui_router(
         return response
 
     @router.get("/settings", response_class=HTMLResponse)
-    def settings_page(request: Request, flash: str | None = None) -> Response:
+    def settings_page(
+        request: Request, flash: str | None = None, tab: str | None = None
+    ) -> Response:
         try:
             user = require_role(request, UserRole.ADMIN)
         except RedirectToLoginError:
             return redirect("/login")
         except PermissionError:
             return Response(status_code=403, content="insufficient role")
-        return render_settings_page(request, user, flash=flash)
+        return render_settings_page(
+            request, user, flash=flash, active_tab=normalize_settings_tab(tab)
+        )
 
     @router.post("/settings")
     async def settings_submit(
         request: Request,
         action: Annotated[str, Form()] = "save",
         csrf_token: Annotated[str, Form()] = "",
+        tab: Annotated[str, Form()] = "",
         church_name: Annotated[str, Form()] = "",
         max_recipients_per_blast: Annotated[int, Form()] = 500,
         max_spend_usd_per_blast: Annotated[float, Form()] = 25.0,
@@ -791,6 +803,24 @@ def create_ui_router(
 
         telephony = telephony_resolver()
 
+        tab_key = tab.strip().lower()
+        if tab_key not in ("general", "telephony", "oidc"):
+            tab_key = ""
+        apply_general = tab_key in ("", "general")
+        apply_telephony = tab_key in ("", "telephony")
+        apply_oidc = tab_key in ("", "oidc")
+
+        def save_redirect() -> Response:
+            if tab_key:
+                return redirect(f"/settings?tab={tab_key}")
+            return redirect("/settings")
+
+        if oidc_recovery_mode and tab_key in ("general", "telephony"):
+            return Response(
+                status_code=403,
+                content="entitlement recovery permits OIDC settings only",
+            )
+
         with session_factory() as session:
             church = get_church(session)
             church_preexists = church is not None
@@ -802,7 +832,7 @@ def create_ui_router(
             if action == "initiate_caller_id":
                 number = normalize_phone(verify_number) if verify_number else None
                 if number is None:
-                    return redirect("/settings")
+                    return redirect("/settings?tab=telephony")
                 method = verify_method.strip().lower() if verify_method.strip() else "call"
                 if method not in ("call", "sms"):
                     method = "call"
@@ -811,8 +841,8 @@ def create_ui_router(
                         number, method, verify_extension.strip() or None
                     )
                 except Exception:
-                    return redirect("/settings")
-                resp = redirect("/settings")
+                    return redirect("/settings?tab=telephony")
+                resp = redirect("/settings?tab=telephony")
                 # Carry the number being verified through the OTP round trip;
                 # it is the admin's own input, scoped to a 15-minute HTTP-only cookie.
                 resp.set_cookie(
@@ -857,7 +887,7 @@ def create_ui_router(
                             church.default_caller_id = box.encrypt(number)
                             church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
                             session.commit()
-                resp = redirect("/settings")
+                resp = redirect("/settings?tab=telephony")
                 resp.delete_cookie("herald_cid_verification")
                 return resp
 
@@ -879,7 +909,7 @@ def create_ui_router(
                         session.commit()
                     except Exception:
                         pass
-                return redirect("/settings")
+                return redirect("/settings?tab=telephony")
 
             existing_caller = (
                 decrypt_or_none(church.default_caller_id) if church_preexists else None
@@ -894,7 +924,7 @@ def create_ui_router(
                 normalize_phone(verify_number) if verify_number.strip() else None
             )
             # action == "save"
-            if oidc_recovery_mode and (
+            if oidc_recovery_mode and tab_key == "" and (
                 not church_preexists
                 or church_name != church.church_name
                 or max_recipients_per_blast != church.max_recipients_per_blast
@@ -932,16 +962,22 @@ def create_ui_router(
                     status_code=403,
                     content="entitlement recovery permits OIDC settings only",
                 )
-            if church_name:
-                church.church_name = church_name
-            church.max_recipients_per_blast = max(1, max_recipients_per_blast)
-            church.max_spend_usd_per_blast = max(0.0, max_spend_usd_per_blast)
-            if plivo_auth_id.strip():
+            if apply_general:
+                if church_name:
+                    church.church_name = church_name
+                church.max_recipients_per_blast = max(1, max_recipients_per_blast)
+                church.max_spend_usd_per_blast = max(0.0, max_spend_usd_per_blast)
+            if apply_telephony and plivo_auth_id.strip():
                 church.plivo_auth_id_enc = box.encrypt(plivo_auth_id.strip())
-            if plivo_auth_token.strip():
+            if apply_telephony and plivo_auth_token.strip():
                 church.plivo_auth_token_enc = box.encrypt(plivo_auth_token.strip())
-            provider_choice = telephony_provider.strip().lower()
-            if switch_to_telnyx.strip() and church.telephony_provider == "plivo":
+            provider_choice = telephony_provider.strip().lower() if apply_telephony else ""
+            switching_to_telnyx = (
+                apply_telephony
+                and switch_to_telnyx.strip()
+                and church.telephony_provider == "plivo"
+            )
+            if switching_to_telnyx:
                 # Migration is only safe once Telnyx credentials are in place
                 # (already saved or in this submission) and no blast is in
                 # flight — in-flight Plivo calls would otherwise be stranded.
@@ -956,29 +992,34 @@ def create_ui_router(
                     ).scalar_one()
                 )
                 provider_choice = "telnyx" if telnyx_ready and not blasts_in_flight else "plivo"
-            if provider_choice == "telnyx":
+            if apply_telephony and provider_choice == "telnyx":
                 church.telephony_provider = "telnyx"
-            elif provider_choice == "plivo" and church.telephony_provider == "plivo":
+            elif (
+                apply_telephony
+                and provider_choice == "plivo"
+                and church.telephony_provider == "plivo"
+            ):
                 # Plivo is hidden from the UI (owner decision 2026-12-31, ADR
                 # 0006): only installations already on Plivo may stay on it.
                 church.telephony_provider = "plivo"
-            if telnyx_api_key.strip():
+            if apply_telephony and telnyx_api_key.strip():
                 church.telnyx_api_key_enc = box.encrypt(telnyx_api_key.strip())
-            if telnyx_connection_id.strip():
+            if apply_telephony and telnyx_connection_id.strip():
                 church.telnyx_connection_id = telnyx_connection_id.strip()
-            if telnyx_public_key.strip():
+            if apply_telephony and telnyx_public_key.strip():
                 church.telnyx_public_key_enc = box.encrypt(telnyx_public_key.strip())
-            caller_input = church_phone_number.strip() or default_caller_id.strip()
-            caller = normalize_phone(caller_input) if caller_input else None
-            if caller:
-                existing_caller = decrypt_or_none(church.default_caller_id)
-                if existing_caller != caller:
-                    church.default_caller_id = box.encrypt(caller)
-                    church.caller_id_attestation = CallerIdAttestation.UNKNOWN
+            if apply_telephony:
+                caller_input = church_phone_number.strip() or default_caller_id.strip()
+                caller = normalize_phone(caller_input) if caller_input else None
+                if caller:
+                    existing_caller = decrypt_or_none(church.default_caller_id)
+                    if existing_caller != caller:
+                        church.default_caller_id = box.encrypt(caller)
+                        church.caller_id_attestation = CallerIdAttestation.UNKNOWN
             # SMS configuration cannot be mutated while SMS is disabled.
             sms_from = (
                 normalize_phone(sms_from_number)
-                if sms_from_number.strip() and settings.sms_enabled
+                if apply_telephony and sms_from_number.strip() and settings.sms_enabled
                 else None
             )
             if sms_from:
@@ -986,42 +1027,43 @@ def create_ui_router(
                 if church.sms_10dlc_status == Sms10DlcStatus.UNCONFIGURED:
                     church.sms_10dlc_status = Sms10DlcStatus.PENDING
 
-            provider = oidc_provider.strip().lower()
-            if provider not in ("disabled", "georg", "custom"):
-                provider = "disabled"
-            new_oidc_issuer = oidc_issuer.strip() or None
-            new_oidc_client_id = oidc_client_id.strip() or None
-            previous_provider = church.oidc_provider or "disabled"
+            if apply_oidc:
+                provider = oidc_provider.strip().lower()
+                if provider not in ("disabled", "georg", "custom"):
+                    provider = "disabled"
+                new_oidc_issuer = oidc_issuer.strip() or None
+                new_oidc_client_id = oidc_client_id.strip() or None
+                previous_provider = church.oidc_provider or "disabled"
 
-            def _effective_issuer(issuer: str | None, for_provider: str) -> str | None:
-                if for_provider == "georg":
-                    return issuer or GEORG_OIDC_ISSUER
-                return issuer
+                def _effective_issuer(issuer: str | None, for_provider: str) -> str | None:
+                    if for_provider == "georg":
+                        return issuer or GEORG_OIDC_ISSUER
+                    return issuer
 
-            endpoint_changed = (
-                _effective_issuer(church.oidc_issuer or None, previous_provider)
-                != _effective_issuer(new_oidc_issuer, provider)
-                or (church.oidc_client_id or None) != new_oidc_client_id
-            )
-            active_provider_changed = (
-                previous_provider != provider
-                and previous_provider != "disabled"
-                and provider != "disabled"
-            )
-            church.oidc_provider = provider
-            church.oidc_issuer = new_oidc_issuer
-            church.oidc_client_id = new_oidc_client_id
-            church.oidc_allowed_domain = oidc_allowed_domain.strip().lower().lstrip("@") or None
-            church.oidc_platform_org_id = oidc_platform_org_id.strip() or None
-            church.oidc_platform_api_url = oidc_platform_api_url.strip() or None
-            if oidc_client_secret.strip():
-                church.oidc_client_secret_enc = box.encrypt(oidc_client_secret.strip())
-            elif endpoint_changed or active_provider_changed:
-                # A blank secret normally means "unchanged", but carrying it to
-                # a different issuer/client/provider would disclose it there.
-                church.oidc_client_secret_enc = None
+                endpoint_changed = (
+                    _effective_issuer(church.oidc_issuer or None, previous_provider)
+                    != _effective_issuer(new_oidc_issuer, provider)
+                    or (church.oidc_client_id or None) != new_oidc_client_id
+                )
+                active_provider_changed = (
+                    previous_provider != provider
+                    and previous_provider != "disabled"
+                    and provider != "disabled"
+                )
+                church.oidc_provider = provider
+                church.oidc_issuer = new_oidc_issuer
+                church.oidc_client_id = new_oidc_client_id
+                church.oidc_allowed_domain = oidc_allowed_domain.strip().lower().lstrip("@") or None
+                church.oidc_platform_org_id = oidc_platform_org_id.strip() or None
+                church.oidc_platform_api_url = oidc_platform_api_url.strip() or None
+                if oidc_client_secret.strip():
+                    church.oidc_client_secret_enc = box.encrypt(oidc_client_secret.strip())
+                elif endpoint_changed or active_provider_changed:
+                    # A blank secret normally means "unchanged", but carrying it to
+                    # a different issuer/client/provider would disclose it there.
+                    church.oidc_client_secret_enc = None
             session.commit()
-        return redirect("/settings")
+        return save_redirect()
 
     @router.post("/settings/telnyx/autoconfigure")
     async def telnyx_autoconfigure(
@@ -1052,7 +1094,7 @@ def create_ui_router(
         import urllib.parse
 
         def flash_redirect(message: str) -> Response:
-            return redirect(f"/settings?flash={urllib.parse.quote(message)}")
+            return redirect(f"/settings?tab=telephony&flash={urllib.parse.quote(message)}")
 
         caller_input = church_phone_number.strip() or default_caller_id.strip()
         caller = normalize_phone(caller_input) if caller_input else None
@@ -1062,6 +1104,7 @@ def create_ui_router(
                 request,
                 user,
                 flash=message,
+                active_tab="telephony",
                 autoconfigure_did=autoconfigure_did,
                 autoconfigure_answer_url=autoconfigure_answer_url,
                 church_phone_number_input=caller_input,
@@ -1165,6 +1208,7 @@ def create_ui_router(
                         return render_settings_page(
                             request,
                             user,
+                            active_tab="telephony",
                             flash=(
                                 "Telnyx apps are configured. Choose which existing phone "
                                 "number Herald should use, or buy the closest new local number."
