@@ -1,16 +1,30 @@
 {% extends "base.html" %}
 {% block title %}Church Settings — Herald{% endblock %}
 {% block content %}
+{% set setup_mode = setup_state != 'ready' %}
+{% if setup_mode and setup_state == 'unconfigured' %}
+<h1>Initial setup</h1>
+<p class="muted">Herald needs your Telnyx API key and church phone number before anything else can be used. Saving automatically configures your Telnyx account.</p>
+{% elif setup_mode %}
+<h1>Verify your church phone number</h1>
+<p class="muted">Telephony is configured. Verify ownership of the church phone number to unlock Herald.</p>
+{% else %}
 <h1>Church Settings</h1>
+{% endif %}
 {% if error %}<div class="banner err">{{ error }}</div>{% endif %}
+{% if not setup_mode %}
 <nav class="tabs" aria-label="Settings sections">
   <a class="tab{% if active_tab == 'general' %} active{% endif %}" href="/settings?tab=general"{% if active_tab == 'general' %} aria-current="page"{% endif %}>General</a>
   <a class="tab{% if active_tab == 'telephony' %} active{% endif %}" href="/settings?tab=telephony"{% if active_tab == 'telephony' %} aria-current="page"{% endif %}>Telephony &amp; Caller ID</a>
   <a class="tab{% if active_tab == 'oidc' %} active{% endif %}" href="/settings?tab=oidc"{% if active_tab == 'oidc' %} aria-current="page"{% endif %}>Sign-In (OIDC)</a>
   <a class="tab{% if active_tab == 'integrations' %} active{% endif %}" href="/settings?tab=integrations"{% if active_tab == 'integrations' %} aria-current="page"{% endif %}>Integrations</a>
+  <a class="tab{% if active_tab == 'advanced' %} active{% endif %}" href="/settings?tab=advanced"{% if active_tab == 'advanced' %} aria-current="page"{% endif %}>Advanced</a>
 </nav>
+{% else %}
+<p class="muted" style="margin-bottom:1rem;"><a href="/settings?tab=advanced">Advanced / manual setup</a> (not normally needed)</p>
+{% endif %}
 
-{% if active_tab == 'general' %}
+{% if active_tab == 'general' and not setup_mode %}
 <form method="post" action="/settings">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <input type="hidden" name="tab" value="general">
@@ -37,17 +51,17 @@
 <input type="hidden" name="tab" value="telephony">
 <input type="hidden" name="telephony_provider" value="{{ telephony_provider if telephony_provider == 'plivo' else 'telnyx' }}">
 <div class="card" id="telnyx">
-  <h2>BYO Telnyx credentials</h2>
+  <h2>{% if setup_mode %}Step 1: Connect Telnyx{% else %}BYO Telnyx credentials{% endif %}</h2>
   {% if telephony_provider == 'plivo' %}
   <p class="muted">This installation is currently using Plivo. Save your Telnyx credentials below, then check the box to migrate this installation to Telnyx (one-way; the Plivo UI stays hidden afterwards).</p>
   <label><input type="checkbox" name="switch_to_telnyx" value="1"> Switch this installation to Telnyx</label>
   {% endif %}
-  <p class="muted">Paste your Telnyx API Key (from Mission Control → Keys &amp; Credentials) and enter the church's phone number. Herald remembers the church number, fetches your webhook Public Key, configures your voice apps, and uses the closest available local dial-in number. Credentials and phone numbers are encrypted at rest.</p>
+  <p class="muted">Paste your Telnyx API Key (from Mission Control → Keys &amp; Credentials) and enter the church's phone number. When you save, Herald automatically validates the key, fetches your webhook Public Key, configures your voice apps, and sets up the closest available local dial-in number. Credentials and phone numbers are encrypted at rest.</p>
   <label>API Key {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="telnyx_api_key" placeholder="{{ '(unchanged)' if telnyx_configured else '' }}" autocomplete="new-password">
   <label>Church phone number</label>
-  <input type="tel" name="church_phone_number" placeholder="(512) 555-0100" value="{{ church_phone_number_input or '' }}" autocomplete="tel">
-  {% if telnyx_dialin_number_masked %}<p class="muted">Current dial-in number: <strong>{{ telnyx_dialin_number_masked }}</strong></p>{% endif %}
+  <input type="tel" name="church_phone_number" placeholder="512-555-0100" value="{{ church_phone_number_input or '' }}" autocomplete="tel">
+  {% if telnyx_dialin_number_display %}<p class="muted">Current dial-in number: <strong>{{ telnyx_dialin_number_display }}</strong></p>{% endif %}
   {% if telnyx_did_options %}
   <div class="card" style="margin-top: 0.75rem;">
     <h3>Choose your Herald dial-in number</h3>
@@ -58,27 +72,8 @@
     <label><input type="radio" name="did_choice" value="buy_new"> Buy a new local number closest to your church's phone number (~$1/mo)</label>
   </div>
   {% endif %}
-  <details style="margin-top: 0.75rem;">
-    <summary class="muted">Advanced / manual Telnyx setup</summary>
-    <label>Manual dial-in number to bind (optional)</label>
-    <input type="tel" name="autoconfigure_did" placeholder="(512) 555-0100" value="{{ autoconfigure_did or '' }}">
-    <label>Public Key (Ed25519 webhook signing, base64) {% if telnyx_public_key_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
-    <input type="password" name="telnyx_public_key" placeholder="{{ '(unchanged)' if telnyx_public_key_configured else '(auto-fetched by Auto-configure)' }}" autocomplete="new-password">
-    <label>Call Control Connection ID {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
-    <input type="text" name="telnyx_connection_id" value="{{ telnyx_connection_id or '' }}" placeholder="(auto-filled by Auto-configure)" autocomplete="off">
-    <label>Custom TeXML wake URL (optional, e.g. AWS Lambda wake Function URL)</label>
-    <input type="url" name="autoconfigure_answer_url" placeholder="{{ telnyx_dialin_answer_url }}" value="{{ autoconfigure_answer_url or '' }}">
-    <label>Call Control webhook URL (read-only)</label>
-    <input type="text" readonly value="{{ telnyx_voice_events_url }}" onclick="this.select()" aria-label="Telnyx Call Control webhook URL" class="webhook-url">
-    <label>TeXML dial-in answer URL (read-only)</label>
-    <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
-  </details>
   <div class="actions">
-    <!-- Auto-configure stays first in DOM order so pressing Enter in a Telnyx
-         field validates the key through auto-configure (which only saves it
-         once proven valid) instead of storing it unchecked via Save. -->
-    <button type="submit" formaction="/settings/telnyx/autoconfigure" class="secondary">{% if telnyx_did_options %}Confirm number{% else %}Auto-configure Telnyx account{% endif %}</button>
-    <button type="submit" name="action" value="save">Save telephony settings</button>
+    <button type="submit" name="action" value="save">{% if telnyx_did_options %}Confirm number{% else %}Save{% endif %}</button>
   </div>
 </div>
 {% if telephony_provider == 'plivo' %}
@@ -89,18 +84,23 @@
   <input type="text" name="plivo_auth_id" placeholder="{{ '(unchanged)' if plivo_configured else '' }}" autocomplete="off">
   <label>Auth Token {% if plivo_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="plivo_auth_token" placeholder="{{ '(unchanged)' if plivo_configured else '' }}" autocomplete="new-password">
+  <div class="actions">
+    <button type="submit" name="action" value="save">Save</button>
+  </div>
 </div>
 {% endif %}
+{% if attestation == 'unverified' %}
 <div class="card">
-  <h2>Voice caller ID</h2>
+  <h2>{% if setup_mode %}Step 2: Verify your church phone number{% else %}Voice caller ID{% endif %}</h2>
+  {% if not setup_mode %}
   <p class="muted">Attestation A: use a provider-owned number you control. Attestation B: verify your church's existing office number via the Verified Caller ID OTP flow. The remembered church phone number stays unverified until this OTP flow completes.</p>
-  {% if caller_id_masked %}<p>Current caller ID: <strong>{{ caller_id_masked }}</strong> ({{ attestation }})</p>{% endif %}
-  <h3>Verify church office number</h3>
-  <p class="muted">Step 1: enter the number, choose how the telephony provider should reach it, and send the verification code. Step 2: enter the code you receive and confirm — the number becomes your caller ID automatically. If your office phone rings through a phone tree, enter the DTMF extension the provider should dial.</p>
+  {% endif %}
+  {% if caller_id_display %}<p>Church phone number: <strong>{{ caller_id_display }}</strong> ({% if setup_mode %}not yet verified{% else %}{{ attestation }}{% endif %})</p>{% endif %}
+  <p class="muted">Choose how the telephony provider should reach the church phone number and send the verification code, then enter the code you receive and confirm. If your office phone rings through a phone tree, enter the DTMF extension the provider should dial.</p>
   <div class="row">
     <div>
       <label>Number to verify</label>
-      <input type="tel" name="verify_number" placeholder="(512) 555-0100" value="{{ verify_number_input or '' }}">
+      <input type="tel" name="verify_number" placeholder="512-555-0100" value="{{ verify_number_input or '' }}">
     </div>
     <div>
       <label>Verification method</label>
@@ -126,12 +126,19 @@
     <button type="submit" name="action" value="verify_caller_id" class="secondary">Confirm &amp; set as Caller ID</button>
   </div>
 </div>
-{% if sms_enabled %}
+{% else %}
+<div class="card">
+  <h2>Voice caller ID</h2>
+  {% if caller_id_display %}<p>Church phone number: <strong>{{ caller_id_display }}</strong> <span class="badge ok">Verified</span></p>{% endif %}
+  <p class="muted">Changing the church phone number above will require re-verification.</p>
+</div>
+{% endif %}
+{% if sms_enabled and not setup_mode %}
 <div class="card">
   <h2>SMS</h2>
   <label>SMS from number</label>
-  <input type="tel" name="sms_from_number" placeholder="(512) 555-0100" value="">
-  {% if sms_from_masked %}<p>Current SMS number: <strong>{{ sms_from_masked }}</strong></p>{% endif %}
+  <input type="tel" name="sms_from_number" placeholder="512-555-0100" value="">
+  {% if sms_from_display %}<p>Current SMS number: <strong>{{ sms_from_display }}</strong></p>{% endif %}
   <p>A2P 10DLC readiness:
     {% if ten_dlc_status == 'verified' %}<span class="badge ok">Verified</span>
     {% elif ten_dlc_status == 'pending' %}<span class="badge warn">Pending</span>
@@ -145,6 +152,7 @@
   </div>
   <div class="actions">
     <button type="submit" name="action" value="check_10dlc" class="secondary">Check 10DLC Readiness</button>
+    <button type="submit" name="action" value="save">Save</button>
   </div>
 </div>
 {% endif %}
@@ -196,11 +204,49 @@
 </form>
 {% endif %}
 
-{% if active_tab == 'integrations' %}
+{% if active_tab == 'integrations' and not setup_mode %}
 <div class="card">
   <h2>Realm integration</h2>
   <p><span class="badge neutral">Awaiting ACS Realm partner API credentials</span></p>
   <p class="muted">Use the Realm CSV export in the Blast Composer until partner API access is provisioned.</p>
 </div>
+{% endif %}
+
+{% if active_tab == 'advanced' %}
+<div class="banner warn">Warning: These manual settings should not normally be needed — Herald configures Telnyx automatically when you save on the Telephony tab.</div>
+<form method="post" action="/settings">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="tab" value="advanced">
+<div class="card">
+  <h2>Advanced / manual Telnyx setup</h2>
+  <label>Call Control Connection ID {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="text" name="telnyx_connection_id" value="{{ telnyx_connection_id or '' }}" placeholder="(auto-filled by auto-configure)" autocomplete="off">
+  <label>Public Key (Ed25519 webhook signing, base64) {% if telnyx_public_key_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="password" name="telnyx_public_key" placeholder="{{ '(unchanged)' if telnyx_public_key_configured else '(auto-fetched by auto-configure)' }}" autocomplete="new-password">
+  <label>Manual dial-in number (overrides the auto-selected number)</label>
+  <input type="tel" name="manual_dialin_number" placeholder="512-555-0100" value="{{ telnyx_dialin_number_display or '' }}">
+  <label>Call Control webhook URL (read-only)</label>
+  <input type="text" readonly value="{{ telnyx_voice_events_url }}" onclick="this.select()" aria-label="Telnyx Call Control webhook URL" class="webhook-url">
+  <label>TeXML dial-in answer URL (read-only)</label>
+  <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
+  <div class="actions">
+    <button type="submit" name="action" value="save">Save advanced settings</button>
+  </div>
+</div>
+</form>
+<form method="post" action="/settings/telnyx/autoconfigure">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<div class="card">
+  <h2>Re-run auto-configure with overrides</h2>
+  <p class="muted">Re-runs the automatic Telnyx configuration, optionally binding a specific dial-in number or using a custom TeXML wake URL (e.g. the AWS Lambda wake endpoint).</p>
+  <label>Manual dial-in number to bind (optional)</label>
+  <input type="tel" name="autoconfigure_did" placeholder="512-555-0100" value="{{ autoconfigure_did or '' }}">
+  <label>Custom TeXML wake URL (optional)</label>
+  <input type="url" name="autoconfigure_answer_url" placeholder="{{ telnyx_dialin_answer_url }}" value="{{ autoconfigure_answer_url or '' }}">
+  <div class="actions">
+    <button type="submit" class="secondary">Re-run auto-configure</button>
+  </div>
+</div>
+</form>
 {% endif %}
 {% endblock %}

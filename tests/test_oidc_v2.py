@@ -403,6 +403,9 @@ def custom_env(tmp_path: Path):
             )
         )
         session.commit()
+    from _setup import mark_church_ready
+
+    mark_church_ready(factory, SECRET)
     return settings, app, client, factory
 
 

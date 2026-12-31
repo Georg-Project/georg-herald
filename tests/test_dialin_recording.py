@@ -123,6 +123,9 @@ def make_app(
             )
         )
         session.commit()
+    from _setup import mark_church_ready
+
+    mark_church_ready(factory, SECRET)
     return settings, app, client, factory
 
 
@@ -607,7 +610,7 @@ def test_ui_shows_card_with_dialin_number(tmp_path: Path) -> None:
     response = client.get("/audio")
     assert response.status_code == 200
     assert "Record by phone" in response.text
-    assert "+15551234567" in response.text
+    assert "555-123-4567" in response.text
 
 
 def test_cancel_session(tmp_path: Path) -> None:

@@ -138,6 +138,9 @@ def make_app(
             )
         )
         session.commit()
+    from _setup import mark_church_ready
+
+    mark_church_ready(factory, SECRET)
     return settings, app, client, factory
 
 

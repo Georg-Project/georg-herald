@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from _telnyxmock import autoconfigure_transport
 from herald.auth.entitlements import Entitlement, EntitlementStatus
 from herald.auth.passwords import hash_password
 from herald.auth.sessions import SESSION_COOKIE_NAME
 from herald.config import HeraldSettings
-from herald.db.models import ChurchSettings, User, UserRole
+from herald.db.models import CallerIdAttestation, ChurchSettings, User, UserRole
 from herald.security.crypto import SecretBox
 from herald.web.app import create_app
 from herald.web.routes import csrf_token_for
@@ -63,12 +65,28 @@ def csrf(client: TestClient) -> str:
     return csrf_token_for(cookie, SECRET)
 
 
+def seed_ready_church(factory, caller: str = "+12025550142") -> None:
+    box = SecretBox(SECRET)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        if church is None:
+            church = ChurchSettings(church_name="Test Church")
+            session.add(church)
+        church.telephony_provider = "telnyx"
+        church.telnyx_api_key_enc = box.encrypt("telnyx-key")
+        church.telnyx_connection_id = "conn-1"
+        church.default_caller_id = box.encrypt(caller)
+        church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
+        session.commit()
+
+
 # -- tab rendering -----------------------------------------------------------
 
 
-def test_settings_renders_all_four_tabs(env) -> None:
-    _s, _a, client, _f = env
+def test_settings_renders_all_five_tabs(env) -> None:
+    _s, _a, client, factory = env
     login_admin(client)
+    seed_ready_church(factory)
 
     general = client.get("/settings?tab=general")
     assert general.status_code == 200
@@ -97,10 +115,20 @@ def test_settings_renders_all_four_tabs(env) -> None:
     assert integrations.status_code == 200
     assert "Awaiting ACS Realm partner API credentials" in integrations.text
 
+    advanced = client.get("/settings?tab=advanced")
+    assert advanced.status_code == 200
+    assert "should not normally be needed" in advanced.text
+    assert 'name="telnyx_connection_id"' in advanced.text
+    assert 'name="tab" value="advanced"' in advanced.text
+    # Manual fields moved out of the telephony tab.
+    assert 'name="telnyx_connection_id"' not in telephony.text
+    assert 'name="autoconfigure_did"' not in telephony.text
+
 
 def test_settings_default_and_invalid_tab_fall_back_to_general(env) -> None:
-    _s, _a, client, _f = env
+    _s, _a, client, factory = env
     login_admin(client)
+    seed_ready_church(factory)
     for url in ("/settings", "/settings?tab=bogus", "/settings?tab="):
         page = client.get(url)
         assert page.status_code == 200
@@ -194,9 +222,22 @@ def test_oidc_tab_save_preserves_general_and_telephony(env) -> None:
         assert box.decrypt(church.telnyx_api_key_enc) == "telnyx-key"
 
 
-def test_telephony_tab_save_preserves_general_and_oidc(env) -> None:
+def test_telephony_tab_save_preserves_general_and_oidc(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _s, _a, client, factory = env
     login_admin(client)
+    # Saving a new Telnyx key triggers auto-configure; mock the Telnyx API.
+    real_client_cls = httpx.AsyncClient
+    autoconf_client, _requests = autoconfigure_transport(existing=False, with_did=False)
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return autoconf_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     box = SecretBox(SECRET)
     with factory() as session:
         session.add(
@@ -222,7 +263,7 @@ def test_telephony_tab_save_preserves_general_and_oidc(env) -> None:
         },
     )
     assert response.status_code == 303
-    assert response.headers["location"] == "/settings?tab=telephony"
+    assert response.headers["location"].startswith("/settings?tab=telephony")
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
         assert box.decrypt(church.telnyx_api_key_enc) == "fresh-key"

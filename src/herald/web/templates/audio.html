@@ -181,7 +181,7 @@
           {% if can_write %}
           <form method="post" action="/audio/{{ a.id }}/test-call" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="tel" name="to_number" placeholder="(512) 555-0100" style="width:150px;display:inline-block;" required>
+            <input type="tel" name="to_number" placeholder="512-555-0100" style="width:150px;display:inline-block;" required>
             <button type="submit" class="secondary">Send Test Call to Me</button>
           </form>
           {% endif %}

@@ -98,7 +98,7 @@ from herald.db.models import (
 )
 from herald.dnc.service import DncService
 from herald.ingestion.csv_import import GenericCsvProvider, PhoneFilterMode, RealmCsvProvider
-from herald.ingestion.normalize import normalize_phone
+from herald.ingestion.normalize import format_phone_display, normalize_phone
 from herald.ingestion.pasted import extract_from_text
 from herald.providers.chms import RecipientCandidate
 from herald.providers.telephony import TelephonyProvider
@@ -554,44 +554,63 @@ def create_ui_router(
         response.delete_cookie("herald_oidc_state")
         return response
 
-    # -- dashboard -----------------------------------------------------------
+    # -- setup funnel (2-step gate) ------------------------------------------
 
-    def onboarding_state() -> dict[str, object] | None:
-        with session_factory() as session:
-            church = get_church(session)
-            blast_count = session.execute(
-                select(func.count()).select_from(Blast)
-            ).scalar_one()
-            if church is None:
-                return {
-                    "dismissed": False,
-                    "plivo_configured": False,
-                    "caller_id_configured": False,
-                    "contacts_imported": blast_count > 0,
-                    "test_call_sent": False,
-                    "voice_ready": False,
-                    "sms_10dlc_status": "unconfigured",
-                }
-            plivo_configured = bool(
-                (church.plivo_auth_id_enc and church.plivo_auth_token_enc)
-                or (church.telnyx_api_key_enc and church.telnyx_connection_id)
+    def church_setup_state(church: ChurchSettings | None) -> str:
+        """Classify the church into the setup funnel: unconfigured / unverified / ready."""
+        if church is None:
+            return "unconfigured"
+        if (church.telephony_provider or "telnyx") == "plivo":
+            configured = bool(
+                church.plivo_auth_id_enc
+                and church.plivo_auth_token_enc
+                and church.default_caller_id
             )
-            caller_id_configured = church.default_caller_id is not None
-            return {
-                "dismissed": bool(church.onboarding_dismissed),
-                "plivo_configured": plivo_configured,
-                "caller_id_configured": caller_id_configured,
-                "contacts_imported": blast_count > 0,
-                "test_call_sent": church.first_test_call_sent_at is not None,
-                "voice_ready": plivo_configured and caller_id_configured,
-                "sms_10dlc_status": church.sms_10dlc_status.value,
-            }
+        else:
+            configured = bool(
+                church.telnyx_api_key_enc
+                and church.default_caller_id
+                and church.telnyx_connection_id
+            )
+        if not configured:
+            return "unconfigured"
+        if church.caller_id_attestation == CallerIdAttestation.UNKNOWN:
+            return "unverified"
+        return "ready"
+
+    def current_setup_state() -> str:
+        with session_factory() as session:
+            return church_setup_state(get_church(session))
+
+    def setup_gate_response(request: Request, user: User) -> Response | None:
+        """Gate app pages behind the 2-step setup funnel.
+
+        Admins are redirected to the focused setup page; other signed-in users
+        see a clean setup-in-progress message. Returns None when setup is done.
+        """
+        state = current_setup_state()
+        if state == "ready":
+            return None
+        if user.role != UserRole.ADMIN:
+            response = templates.TemplateResponse(
+                request,
+                "setup_pending.html",
+                context(request, user, flash=None),
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        return redirect("/settings?tab=telephony")
+
+    # -- dashboard -----------------------------------------------------------
 
     @router.get("/", response_class=HTMLResponse)
     def dashboard(request: Request) -> Response:
         user = current_user(request)
         if user is None:
             return redirect("/login")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         with session_factory() as session:
             blasts = list(
                 session.execute(
@@ -599,9 +618,6 @@ def create_ui_router(
                 ).scalars().all()
             )
             session.expunge_all()
-        onboarding = None
-        if user.role in (UserRole.ADMIN, UserRole.SENDER):
-            onboarding = onboarding_state()
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -610,68 +626,12 @@ def create_ui_router(
                 user,
                 blasts=blasts,
                 flash=None,
-                onboarding=onboarding,
-                sms_webhook_url=f"{settings.base_url.rstrip('/')}/webhooks/plivo/sms/inbound",
             ),
         )
 
-    # -- onboarding checklist --------------------------------------------------
-
-    @router.post("/onboarding/dismiss")
-    async def onboarding_dismiss(
-        request: Request,
-        csrf_token: Annotated[str, Form()] = "",
-    ) -> Response:
-        try:
-            require_role(request, UserRole.SENDER)
-        except RedirectToLoginError:
-            return redirect("/login")
-        except PermissionError:
-            return Response(status_code=403, content="insufficient role")
-        try:
-            verify_csrf_or_403(request, csrf_token)
-        except PermissionError:
-            return Response(status_code=403, content="invalid CSRF token")
-        if not entitlement().can_mutate_settings:
-            return Response(status_code=403, content="entitlement suspended: read-only mode")
-        with session_factory() as session:
-            church = get_church(session)
-            if church is None:
-                church = ChurchSettings(church_name="My Church")
-                session.add(church)
-            church.onboarding_dismissed = True
-            session.commit()
-        return redirect("/")
-
-    @router.post("/onboarding/reopen")
-    async def onboarding_reopen(
-        request: Request,
-        csrf_token: Annotated[str, Form()] = "",
-    ) -> Response:
-        try:
-            require_role(request, UserRole.SENDER)
-        except RedirectToLoginError:
-            return redirect("/login")
-        except PermissionError:
-            return Response(status_code=403, content="insufficient role")
-        try:
-            verify_csrf_or_403(request, csrf_token)
-        except PermissionError:
-            return Response(status_code=403, content="invalid CSRF token")
-        if not entitlement().can_mutate_settings:
-            return Response(status_code=403, content="entitlement suspended: read-only mode")
-        with session_factory() as session:
-            church = get_church(session)
-            if church is None:
-                church = ChurchSettings(church_name="My Church")
-                session.add(church)
-            church.onboarding_dismissed = False
-            session.commit()
-        return redirect("/")
-
     # -- settings ------------------------------------------------------------
 
-    settings_tabs = ("general", "telephony", "oidc", "integrations")
+    settings_tabs = ("general", "telephony", "oidc", "integrations", "advanced")
 
     def normalize_settings_tab(value: str | None) -> str:
         return value if value in settings_tabs else "general"
@@ -718,20 +678,34 @@ def create_ui_router(
                 "telnyx_dialin_answer_url": (
                     f"{settings.base_url}/webhooks/telnyx/voice/record/answer"
                 ),
-                "autoconfigure_did": autoconfigure_did,
+                "autoconfigure_did": format_phone_display(autoconfigure_did),
                 "autoconfigure_answer_url": autoconfigure_answer_url,
-                "default_caller_id_input": default_caller_id_input or remembered_caller or "",
-                "church_phone_number_input": church_phone_number_input
-                or default_caller_id_input
-                or remembered_caller
-                or "",
-                "verify_number_input": verify_number_input or remembered_caller or "",
-                "telnyx_did_options": telnyx_did_options,
-                "telnyx_dialin_number_masked": (
-                    DncService.mask_phone(remembered_dialin) if remembered_dialin else None
+                "default_caller_id_input": format_phone_display(
+                    default_caller_id_input or remembered_caller or ""
                 ),
-                "caller_id_masked": None,
-                "sms_from_masked": None,
+                "church_phone_number_input": format_phone_display(
+                    church_phone_number_input
+                    or default_caller_id_input
+                    or remembered_caller
+                    or ""
+                ),
+                "verify_number_input": format_phone_display(
+                    verify_number_input or remembered_caller or ""
+                ),
+                "telnyx_did_options": (
+                    [
+                        {**row, "phone_number": format_phone_display(row.get("phone_number") or "")}
+                        for row in telnyx_did_options
+                    ]
+                    if telnyx_did_options
+                    else None
+                ),
+                "telnyx_dialin_number_display": (
+                    format_phone_display(remembered_dialin) if remembered_dialin else None
+                ),
+                "caller_id_display": None,
+                "sms_from_display": None,
+                "setup_state": church_setup_state(church),
                 "attestation": (
                     {
                         CallerIdAttestation.PLIVO_DID: "provider-owned number",
@@ -755,10 +729,10 @@ def create_ui_router(
             if church is not None:
                 caller = remembered_caller
                 if caller:
-                    data["caller_id_masked"] = DncService.mask_phone(caller)
+                    data["caller_id_display"] = format_phone_display(caller)
                 sms_from = decrypt_or_none(church.sms_from_number)
                 if sms_from:
-                    data["sms_from_masked"] = DncService.mask_phone(sms_from)
+                    data["sms_from_display"] = format_phone_display(sms_from)
         response = templates.TemplateResponse(
             request, "settings.html", context(request, user, **data)
         )
@@ -775,8 +749,15 @@ def create_ui_router(
             return redirect("/login")
         except PermissionError:
             return Response(status_code=403, content="insufficient role")
+        active = normalize_settings_tab(tab)
+        state = current_setup_state()
+        if state != "ready" and active in ("general", "integrations"):
+            # The Telephony tab is the focused setup page; OIDC stays reachable
+            # so entitlement recovery can never be trapped, and Advanced stays
+            # reachable as the deliberate escape hatch.
+            return redirect("/settings?tab=telephony")
         return render_settings_page(
-            request, user, flash=flash, active_tab=normalize_settings_tab(tab)
+            request, user, flash=flash, active_tab=active
         )
 
     @router.post("/settings")
@@ -795,6 +776,8 @@ def create_ui_router(
         telnyx_api_key: Annotated[str, Form()] = "",
         telnyx_connection_id: Annotated[str, Form()] = "",
         telnyx_public_key: Annotated[str, Form()] = "",
+        manual_dialin_number: Annotated[str, Form()] = "",
+        did_choice: Annotated[str, Form()] = "",
         default_caller_id: Annotated[str, Form()] = "",
         church_phone_number: Annotated[str, Form()] = "",
         sms_from_number: Annotated[str, Form()] = "",
@@ -842,11 +825,12 @@ def create_ui_router(
         telephony = telephony_resolver()
 
         tab_key = tab.strip().lower()
-        if tab_key not in ("general", "telephony", "oidc"):
+        if tab_key not in ("general", "telephony", "oidc", "integrations", "advanced"):
             tab_key = ""
         apply_general = tab_key in ("", "general")
         apply_telephony = tab_key in ("", "telephony")
         apply_oidc = tab_key in ("", "oidc")
+        apply_advanced = tab_key in ("", "advanced")
 
         def save_redirect() -> Response:
             if tab_key:
@@ -1048,12 +1032,22 @@ def create_ui_router(
                 # Plivo is hidden from the UI (owner decision 2026-12-31, ADR
                 # 0006): only installations already on Plivo may stay on it.
                 church.telephony_provider = "plivo"
-            if apply_telephony and telnyx_api_key.strip():
-                church.telnyx_api_key_enc = box.encrypt(telnyx_api_key.strip())
-            if apply_telephony and telnyx_connection_id.strip():
+            # A submitted Telnyx key is only persisted after auto-configure
+            # proves it valid (below). The legacy exception: an installation
+            # still on Plivo may stage Telnyx credentials ahead of migration.
+            submitted_telnyx_key = telnyx_api_key.strip() if apply_telephony else ""
+            staying_on_plivo = (church.telephony_provider or "telnyx") == "plivo"
+            if apply_telephony and submitted_telnyx_key and staying_on_plivo:
+                church.telnyx_api_key_enc = box.encrypt(submitted_telnyx_key)
+            if (apply_telephony or apply_advanced) and telnyx_connection_id.strip():
                 church.telnyx_connection_id = telnyx_connection_id.strip()
-            if apply_telephony and telnyx_public_key.strip():
+            if (apply_telephony or apply_advanced) and telnyx_public_key.strip():
                 church.telnyx_public_key_enc = box.encrypt(telnyx_public_key.strip())
+            if apply_advanced and manual_dialin_number.strip():
+                manual_dialin = normalize_phone(manual_dialin_number.strip())
+                if manual_dialin is not None:
+                    church.telnyx_dialin_number_enc = box.encrypt(manual_dialin)
+            caller_changed = False
             if apply_telephony:
                 caller_input = church_phone_number.strip() or default_caller_id.strip()
                 caller = normalize_phone(caller_input) if caller_input else None
@@ -1062,6 +1056,7 @@ def create_ui_router(
                     if existing_caller != caller:
                         church.default_caller_id = box.encrypt(caller)
                         church.caller_id_attestation = CallerIdAttestation.UNKNOWN
+                        caller_changed = True
             # SMS configuration cannot be mutated while SMS is disabled.
             sms_from = (
                 normalize_phone(sms_from_number)
@@ -1109,34 +1104,49 @@ def create_ui_router(
                     # a different issuer/client/provider would disclose it there.
                     church.oidc_client_secret_enc = None
             session.commit()
+
+            # Save on the Telephony tab automatically runs Telnyx
+            # auto-configuration whenever there is something to configure:
+            # a newly submitted key, a missing connection or dial-in number,
+            # or a changed church phone number (which re-checks Verified
+            # Numbers). A submitted replacement key that fails validation is
+            # never persisted, so a working saved key cannot be clobbered.
+            should_autoconfigure = False
+            if apply_telephony and action == "save" and not staying_on_plivo:
+                have_key = bool(submitted_telnyx_key) or bool(church.telnyx_api_key_enc)
+                needs_configure = bool(submitted_telnyx_key) or not (
+                    (church.telnyx_connection_id or "").strip()
+                    and church.telnyx_dialin_number_enc
+                )
+                should_autoconfigure = have_key and (needs_configure or caller_changed)
+        if should_autoconfigure:
+            return await run_telnyx_autoconfigure(
+                request,
+                user,
+                telnyx_api_key=submitted_telnyx_key,
+                telnyx_public_key=telnyx_public_key,
+                church_phone_number=church_phone_number,
+                default_caller_id=default_caller_id,
+                verify_number=verify_number,
+                did_choice=did_choice,
+            )
         return save_redirect()
 
-    @router.post("/settings/telnyx/autoconfigure")
-    async def telnyx_autoconfigure(
+    async def run_telnyx_autoconfigure(
         request: Request,
-        csrf_token: Annotated[str, Form()] = "",
-        telnyx_api_key: Annotated[str, Form()] = "",
-        telnyx_public_key: Annotated[str, Form()] = "",
-        autoconfigure_did: Annotated[str, Form()] = "",
-        autoconfigure_answer_url: Annotated[str, Form()] = "",
-        church_phone_number: Annotated[str, Form()] = "",
-        default_caller_id: Annotated[str, Form()] = "",
-        verify_number: Annotated[str, Form()] = "",
-        did_choice: Annotated[str, Form()] = "",
+        user: User,
+        *,
+        telnyx_api_key: str = "",
+        telnyx_public_key: str = "",
+        autoconfigure_did: str = "",
+        autoconfigure_answer_url: str = "",
+        church_phone_number: str = "",
+        default_caller_id: str = "",
+        verify_number: str = "",
+        did_choice: str = "",
     ) -> Response:
-        try:
-            user = require_role(request, UserRole.ADMIN)
-        except RedirectToLoginError:
-            return redirect("/login")
-        except PermissionError:
-            return Response(status_code=403, content="insufficient role")
-        try:
-            verify_csrf_or_403(request, csrf_token)
-        except PermissionError:
-            return Response(status_code=403, content="invalid CSRF token")
-        if not entitlement().can_mutate_settings:
-            return Response(status_code=403, content="entitlement suspended: read-only mode")
-
+        """Shared save+auto-configure flow used by both the Telephony Save
+        button and the standalone auto-configure endpoint."""
         import urllib.parse
 
         def flash_redirect(message: str) -> Response:
@@ -1146,11 +1156,19 @@ def create_ui_router(
         caller = normalize_phone(caller_input) if caller_input else None
 
         def render_error(message: str) -> HTMLResponse:
+            # Manual override fields (wake URL, manual DID binding) live on the
+            # Advanced tab now; errors involving them re-render there.
+            error_tab = (
+                "advanced"
+                if (autoconfigure_did.strip() or autoconfigure_answer_url.strip())
+                and not (church_phone_number.strip() or default_caller_id.strip())
+                else "telephony"
+            )
             return render_settings_page(
                 request,
                 user,
                 flash=message,
-                active_tab="telephony",
+                active_tab=error_tab,
                 autoconfigure_did=autoconfigure_did,
                 autoconfigure_answer_url=autoconfigure_answer_url,
                 church_phone_number_input=caller_input,
@@ -1233,6 +1251,14 @@ def create_ui_router(
             elif result.public_key:
                 church.telnyx_public_key_enc = box.encrypt(result.public_key)
             church.telnyx_connection_id = result.call_control_application_id
+            # If the church phone number is already verified on the Telnyx
+            # account, the OTP step is unnecessary — mark it verified now.
+            if (
+                caller
+                and church.caller_id_attestation == CallerIdAttestation.UNKNOWN
+                and await provider.is_number_verified(caller)
+            ):
+                church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
             session.commit()
 
             selected_did: str | None = None
@@ -1340,6 +1366,45 @@ def create_ui_router(
             message += f" {warning}"
         return flash_redirect(message)
 
+
+    @router.post("/settings/telnyx/autoconfigure")
+    async def telnyx_autoconfigure(
+        request: Request,
+        csrf_token: Annotated[str, Form()] = "",
+        telnyx_api_key: Annotated[str, Form()] = "",
+        telnyx_public_key: Annotated[str, Form()] = "",
+        autoconfigure_did: Annotated[str, Form()] = "",
+        autoconfigure_answer_url: Annotated[str, Form()] = "",
+        church_phone_number: Annotated[str, Form()] = "",
+        default_caller_id: Annotated[str, Form()] = "",
+        verify_number: Annotated[str, Form()] = "",
+        did_choice: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            user = require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+        return await run_telnyx_autoconfigure(
+            request,
+            user,
+            telnyx_api_key=telnyx_api_key,
+            telnyx_public_key=telnyx_public_key,
+            autoconfigure_did=autoconfigure_did,
+            autoconfigure_answer_url=autoconfigure_answer_url,
+            church_phone_number=church_phone_number,
+            default_caller_id=default_caller_id,
+            verify_number=verify_number,
+            did_choice=did_choice,
+        )
+
     # -- unauthenticated guest recording pages (ADR 0005) ---------------------
 
     def protect_guest_response(response: HTMLResponse) -> HTMLResponse:
@@ -1374,7 +1439,7 @@ def create_ui_router(
                 "speaker_name": speaker_name,
                 "flash": flash,
                 "error": error,
-                "dialin_number": effective_dialin_number(),
+                "dialin_number": format_phone_display(effective_dialin_number()),
             },
             status_code=status_code,
         )
@@ -1532,7 +1597,7 @@ def create_ui_router(
             title=title if kind == "record" else "",
             speaker_name=speaker,
             flash=(
-                f"Call {dialin_number} and enter code {pin[:3]}-{pin[3:]} "
+                f"Call {format_phone_display(dialin_number)} and enter code {pin[:3]}-{pin[3:]} "
                 f"within {settings.dialin_pin_ttl_minutes} minutes."
             ),
         )
@@ -1694,7 +1759,7 @@ def create_ui_router(
                 assets=assets,
                 error=error,
                 flash=flash,
-                dialin_number=dialin_number,
+                dialin_number=format_phone_display(dialin_number),
                 dialin_sessions=dialin_sessions,
                 inbox_items=inbox_items,
                 recording_requests=recording_requests,
@@ -1708,6 +1773,9 @@ def create_ui_router(
         user = current_user(request)
         if user is None:
             return redirect("/login")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         return render_audio_page(
             request,
             user,
@@ -2065,6 +2133,9 @@ def create_ui_router(
             return redirect("/login")
         if user.role not in (UserRole.SENDER, UserRole.ADMIN):
             return Response(status_code=403, content="insufficient role")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         try:
             verify_csrf_or_403(request, csrf_token)
         except PermissionError:
@@ -2136,6 +2207,9 @@ def create_ui_router(
             return redirect("/login")
         except PermissionError:
             return Response(status_code=403, content="insufficient role")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         with session_factory() as session:
             assets = list(
                 session.execute(select(AudioAsset).order_by(AudioAsset.created_at.desc()))
@@ -2163,6 +2237,9 @@ def create_ui_router(
             return redirect("/login")
         except PermissionError:
             return Response(status_code=403, content="insufficient role")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         form = await request.form()
         try:
             verify_csrf_or_403(request, str(form.get("csrf_token") or ""))
@@ -2324,6 +2401,9 @@ def create_ui_router(
             return redirect("/login")
         except PermissionError:
             return Response(status_code=403, content="insufficient role")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         result = _confirmation_context(request, user, blast_id)
         if isinstance(result, Response):
             return result
@@ -2344,11 +2424,14 @@ def create_ui_router(
         opt_in_attested: Annotated[str, Form()] = "",
     ) -> Response:
         try:
-            require_role(request, UserRole.SENDER)
+            user = require_role(request, UserRole.SENDER)
         except RedirectToLoginError:
             return redirect("/login")
         except PermissionError:
             return Response(status_code=403, content="insufficient role")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         try:
             verify_csrf_or_403(request, csrf_token)
         except PermissionError:
@@ -2383,6 +2466,9 @@ def create_ui_router(
         user = current_user(request)
         if user is None:
             return redirect("/login")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         status_param = request.query_params.get("status", "")
         valid_statuses = {s.value for s in RecipientStatus}
         status_filter = status_param if status_param in valid_statuses else ""
@@ -2427,7 +2513,9 @@ def create_ui_router(
                     any_purged = True
                 else:
                     decrypted = decrypt_or_none(recipient.phone_e164_enc)
-                    phone_display = decrypted if decrypted else "(unavailable)"
+                    phone_display = (
+                        format_phone_display(decrypted) if decrypted else "(unavailable)"
+                    )
                 recipient_rows.append(
                     {
                         "display_name": recipient.display_name or "—",
@@ -2495,6 +2583,9 @@ def create_ui_router(
         user = current_user(request)
         if user is None:
             return redirect("/login")
+        gate = setup_gate_response(request, user)
+        if gate is not None:
+            return gate
         with session_factory() as session:
             entries = dnc_service.list_entries(session, active_only=True)
             for entry in entries:

@@ -19,12 +19,14 @@ from herald.db.models import (
     BlastChannel,
     BlastRecipient,
     BlastStatus,
+    CallerIdAttestation,
     ChurchSettings,
     DncEntry,
     RecipientStatus,
     User,
     UserRole,
 )
+from herald.ingestion.normalize import format_phone_display
 from herald.providers.telephony import MockTelephonyProvider
 from herald.security.crypto import SecretBox, sign_media_token
 from herald.web.app import create_app
@@ -112,8 +114,11 @@ def env(tmp_path: Path):
             ChurchSettings(
                 church_name="Test Church",
                 telephony_provider="plivo",
+                plivo_auth_id_enc=box.encrypt("plivo-auth-id"),
+                plivo_auth_token_enc=box.encrypt("plivo-auth-token"),
                 default_caller_id=box.encrypt(CALLER),
                 sms_from_number=box.encrypt(CALLER),
+                caller_id_attestation=CallerIdAttestation.VERIFIED_EXTERNAL,
             )
         )
         session.commit()
@@ -484,7 +489,7 @@ def test_voice_blast_full_flow(env) -> None:
     detail = client.get(f"/blasts/{blast_id}")
     assert detail.status_code == 200
     assert "completed" in detail.text
-    assert PHONE1 in detail.text
+    assert format_phone_display(PHONE1) in detail.text
     # Recipients are still in live-call states (mock webhooks never advance
     # them), so the emergency cancel stays available even though dispatch
     # finished and the blast row reads "completed".
@@ -721,6 +726,9 @@ def suspended_env(tmp_path: Path):
             )
         )
         session.commit()
+    from _setup import mark_church_ready
+
+    mark_church_ready(app.state.session_factory, SECRET)
     yield client
 
 
@@ -832,8 +840,8 @@ def test_blast_detail_renders_recipient_table(env) -> None:
     page = client.get(f"/blasts/{blast_id}")
     assert page.status_code == 200
     # Full decrypted numbers shown to authenticated staff while unpurged.
-    assert PHONE1 in page.text
-    assert PHONE2 in page.text
+    assert format_phone_display(PHONE1) in page.text
+    assert format_phone_display(PHONE2) in page.text
     assert "Alice" in page.text
     assert "carrier rejected" in page.text
     assert "$0.0123" in page.text
@@ -861,7 +869,7 @@ def test_blast_detail_status_filter(env) -> None:
     login_admin(client)
     page = client.get(f"/blasts/{blast_id}?status=failed")
     assert page.status_code == 200
-    assert PHONE2 in page.text  # failed recipient shown
+    assert format_phone_display(PHONE2) in page.text  # failed recipient shown
     # completed recipients filtered out of the per-recipient table
     assert PHONE1 not in page.text
     assert "Alice" not in page.text

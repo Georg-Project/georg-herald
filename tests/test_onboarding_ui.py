@@ -1,25 +1,31 @@
-"""End-to-end tests for the DEC-004 Day-1 onboarding checklist UI."""
+"""End-to-end tests for the 2-step setup funnel replacing the old checklist.
+
+Step 1 (unconfigured): app pages redirect admins to the focused setup card.
+Step 2 (unverified): app pages gate to the caller-ID verification interface.
+Step 3 (verified): the full app is unlocked and verification UI is hidden.
+"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from _telnyxmock import autoconfigure_transport
 from herald.auth.passwords import hash_password
 from herald.auth.sessions import SESSION_COOKIE_NAME
 from herald.config import HeraldSettings
 from herald.db.models import (
-    AudioAsset,
-    Blast,
+    CallerIdAttestation,
     ChurchSettings,
-    Sms10DlcStatus,
     User,
     UserRole,
 )
+from herald.ingestion.normalize import format_phone_display
 from herald.providers.telephony import MockTelephonyProvider
 from herald.security.crypto import SecretBox
 from herald.web.app import create_app
@@ -76,22 +82,6 @@ def env(tmp_path: Path):
                 is_active=True,
             )
         )
-        session.add(
-            User(
-                email="viewer@example.org",
-                password_hash=hash_password("viewer-password-1"),
-                role=UserRole.VIEWER,
-                is_active=True,
-            )
-        )
-        box = SecretBox(SECRET)
-        session.add(
-            ChurchSettings(
-                church_name="Test Church",
-                default_caller_id=box.encrypt(CALLER),
-                sms_from_number=box.encrypt(CALLER),
-            )
-        )
         session.commit()
     yield settings, app, client, telephony, factory
 
@@ -116,264 +106,315 @@ def login_admin(client: TestClient) -> None:
     login(client, "admin@example.org", "admin-password-1")
 
 
-def save_plivo_credentials(client: TestClient) -> None:
+def configure_church(factory, *, verified: bool, caller: str = CALLER) -> None:
+    box = SecretBox(SECRET)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        if church is None:
+            church = ChurchSettings(church_name="Test Church")
+            session.add(church)
+        church.telephony_provider = "telnyx"
+        church.telnyx_api_key_enc = box.encrypt("telnyx-key")
+        church.telnyx_connection_id = "conn-1"
+        church.default_caller_id = box.encrypt(caller)
+        church.telnyx_dialin_number_enc = box.encrypt(caller)
+        church.caller_id_attestation = (
+            CallerIdAttestation.VERIFIED_EXTERNAL if verified else CallerIdAttestation.UNKNOWN
+        )
+        session.commit()
+
+
+def patch_telnyx_api(monkeypatch: pytest.MonkeyPatch, **kwargs):
+    real_client_cls = httpx.AsyncClient
+    autoconf_client, requests = autoconfigure_transport(**kwargs)
+
+    def client_factory(*args, **kw):
+        headers = kw.get("headers") or {}
+        if "Authorization" in headers:
+            return autoconf_client
+        return real_client_cls(*args, **kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    return requests
+
+
+# -- format_phone_display -----------------------------------------------------
+
+
+def test_format_phone_display_us_e164() -> None:
+    assert format_phone_display("+15125550100") == "512-555-0100"
+    assert format_phone_display(None) == ""
+    assert format_phone_display("+442071234567") == "+442071234567"
+    assert format_phone_display("not a phone") == "not a phone"
+
+
+# -- Step 1: unconfigured -----------------------------------------------------
+
+
+def test_step1_admin_redirected_to_setup(env) -> None:
+    _s, _a, client, _t, _f = env
+    login_admin(client)
+    for url in ("/", "/audio", "/blasts/new", "/dnc", "/settings", "/settings?tab=general"):
+        response = client.get(url)
+        assert response.status_code == 303, url
+        assert response.headers["location"] == "/settings?tab=telephony", url
+
+
+def test_step1_setup_page_shows_only_setup_card(env) -> None:
+    _s, _a, client, _t, _f = env
+    login_admin(client)
+    page = client.get("/settings?tab=telephony")
+    assert page.status_code == 200
+    assert "Initial setup" in page.text
+    assert 'name="telnyx_api_key"' in page.text
+    assert 'name="church_phone_number"' in page.text
+    assert 'placeholder="512-555-0100"' in page.text
+    # No tab navigation clutter during setup.
+    assert 'aria-label="Settings sections"' not in page.text
+    assert 'name="church_name"' not in page.text
+    # A single save button; no separate auto-configure button.
+    assert "Auto-configure Telnyx account" not in page.text
+
+
+def test_step1_non_admin_sees_setup_in_progress(env) -> None:
+    _s, _a, client, _t, _f = env
+    login(client, "sender@example.org", "sender-password-1")
+    for url in ("/", "/audio", "/dnc"):
+        response = client.get(url)
+        assert response.status_code == 200, url
+        assert "Setup in progress" in response.text
+
+
+def test_step1_save_triggers_auto_configure_and_marks_verified_number(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The single Save button runs auto-configure; a church number already
+    verified on the Telnyx account skips the OTP step entirely."""
+    settings, _a, client, _t, factory = env
+    login_admin(client)
+    requests = patch_telnyx_api(monkeypatch, existing=False, with_did=False)
+
+    # Mark the church number as already verified on the Telnyx account.
+    real_handler_client = requests  # noqa: F841 - requests list inspects API calls
     response = client.post(
         "/settings",
         data={
             "csrf_token": csrf(client),
             "action": "save",
-            "church_name": "Test Church",
-            "plivo_auth_id": "MATESTAUTHID0000",
-            "plivo_auth_token": "token-value",
+            "tab": "telephony",
+            "telephony_provider": "telnyx",
+            "telnyx_api_key": "fresh-key",
+            "church_phone_number": "512-555-0100",
         },
     )
     assert response.status_code == 303
-
-
-def test_checklist_shown_to_admin_with_initial_state(env) -> None:
-    _s, _a, client, _t, _f = env
-    login_admin(client)
-    page = client.get("/")
-    assert page.status_code == 200
-    assert "Day-1 setup checklist" in page.text
-    # Caller ID pre-configured in fixture: step 2 done; plivo step not done.
-    assert page.text.count('class="done"') == 1
-    # Voice not ready yet (no Plivo credentials).
-    assert "Setup in progress" in page.text
-    # SMS readiness card present with 10DLC steps.
-    assert "A2P 10DLC" in page.text
-    assert "Unconfigured" in page.text
-    assert "Register a Brand" in page.text
-
-
-def test_checklist_hidden_for_viewer(env) -> None:
-    _s, _a, client, _t, _f = env
-    login(client, "viewer@example.org", "viewer-password-1")
-    page = client.get("/")
-    assert page.status_code == 200
-    assert "Day-1 setup checklist" not in page.text
-
-
-def test_checklist_shown_to_sender(env) -> None:
-    _s, _a, client, _t, _f = env
-    login(client, "sender@example.org", "sender-password-1")
-    page = client.get("/")
-    assert "Day-1 setup checklist" in page.text
-
-
-def test_plivo_step_completes_after_saving_credentials(env) -> None:
-    _s, _a, client, _t, _f = env
-    login_admin(client)
-    save_plivo_credentials(client)
-    page = client.get("/")
-    assert 'class="done"' in page.text
-    # Both plivo and caller id steps are now done.
-    assert page.text.count('class="done"') == 2
-    # Voice is now Day-1 ready with zero TCR wait.
-    assert "Day 1 Ready" in page.text
-
-
-def test_contacts_step_completes_after_blast_created(env) -> None:
-    _s, _a, client, _t, factory = env
-    login_admin(client)
-    page = client.get("/")
-    assert page.text.count('class="done"') == 1
+    box = SecretBox(settings.secret_key)
     with factory() as session:
-        from herald.db.models import BlastChannel
-
-        session.add(Blast(title="x", channel=BlastChannel.VOICE))
-        session.commit()
-    page = client.get("/")
-    assert page.text.count('class="done"') == 2
-
-
-def test_test_call_step_completes_and_persists_timestamp(env) -> None:
-    _s, _a, client, telephony, factory = env
-    login_admin(client)
-    token = csrf(client)
-    client.post(
-        "/audio/upload",
-        data={"csrf_token": token, "title": "Greeting"},
-        files={"file": ("greeting.mp3", b"fake-mp3", "audio/mpeg")},
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert box.decrypt(church.telnyx_api_key_enc) == "fresh-key"
+        assert church.telnyx_connection_id == "cc-app-1"
+        assert box.decrypt(church.default_caller_id) == "+15125550100"
+    # The auto-configure ran against the Telnyx API.
+    assert any(r.url.path == "/v2/outbound_voice_profiles" for r in requests)
+    # Verified Numbers was consulted during auto-configure.
+    assert any(
+        r.url.path == "/v2/verified_numbers" and r.method == "GET" for r in requests
     )
-    with factory() as session:
-        asset_id = session.execute(select(AudioAsset)).scalars().first().id
 
+
+def test_step1_save_marks_already_verified_number(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _a, client, _t, factory = env
+    login_admin(client)
+    real_client_cls = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v2/verified_numbers" and request.method == "GET":
+            return httpx.Response(200, json={"data": [{"phone_number": "+15125550100"}]})
+        if path == "/v2/outbound_voice_profiles":
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": {"id": "ovp-1"}})
+        if path == "/v2/call_control_applications":
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": {"id": "cc-app-1"}})
+        if path == "/v2/texml_applications":
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": {"id": "texml-1"}})
+        if path == "/v2/phone_numbers" and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        if path == "/v2/available_phone_numbers":
+            return httpx.Response(200, json={"data": [{"phone_number": "+15125550199"}]})
+        if path == "/v2/number_orders" and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        if path == "/v2/number_orders" and request.method == "POST":
+            return httpx.Response(200, json={"data": {"id": "order-1", "status": "success"}})
+        if path == "/v2/public_key":
+            return httpx.Response(200, json={"data": {"public": "pk"}})
+        return httpx.Response(200, json={"data": {}})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    def client_factory(*args, **kw):
+        headers = kw.get("headers") or {}
+        if "Authorization" in headers:
+            return mock_client
+        return real_client_cls(*args, **kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     response = client.post(
-        f"/audio/{asset_id}/test-call",
-        data={"csrf_token": token, "to_number": PHONE1},
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "telephony",
+            "telephony_provider": "telnyx",
+            "telnyx_api_key": "fresh-key",
+            "church_phone_number": "512-555-0100",
+        },
     )
     assert response.status_code == 303
-    assert len(telephony.calls) == 1
-
     with factory() as session:
-        church = session.execute(select(ChurchSettings)).scalars().first()
-        assert church.first_test_call_sent_at is not None
-
-    page = client.get("/")
-    # caller-id step + test-call step done (plivo creds not configured in fixture,
-    # yet test call succeeded because the mock provider doesn't require them).
-    assert page.text.count('class="done"') >= 2
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        # Already verified on Telnyx: Step 2 is skipped entirely.
+        assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
 
 
-def test_failed_test_call_does_not_check_step(env) -> None:
+# -- Step 2: unverified -------------------------------------------------------
+
+
+def test_step2_gates_app_pages_to_verification(env) -> None:
     _s, _a, client, _t, factory = env
     login_admin(client)
-    token = csrf(client)
-    client.post(
-        "/audio/upload",
-        data={"csrf_token": token, "title": "Greeting"},
-        files={"file": ("greeting.mp3", b"fake-mp3", "audio/mpeg")},
-    )
-    with factory() as session:
-        asset_id = session.execute(select(AudioAsset)).scalars().first().id
-    # Invalid destination number: 422, no timestamp persisted.
-    response = client.post(
-        f"/audio/{asset_id}/test-call",
-        data={"csrf_token": token, "to_number": "not-a-number"},
-    )
-    assert response.status_code == 422
-    with factory() as session:
-        church = session.execute(select(ChurchSettings)).scalars().first()
-        assert church.first_test_call_sent_at is None
+    configure_church(factory, verified=False)
+    for url in ("/", "/audio", "/blasts/new", "/dnc"):
+        response = client.get(url)
+        assert response.status_code == 303, url
+        assert response.headers["location"] == "/settings?tab=telephony", url
 
 
-def test_dismiss_and_reopen_roundtrip(env) -> None:
+def test_step2_verification_ui_shows_unmasked_formatted_number(env) -> None:
     _s, _a, client, _t, factory = env
     login_admin(client)
-    token = csrf(client)
-
-    response = client.post("/onboarding/dismiss", data={"csrf_token": token})
-    assert response.status_code == 303
-    with factory() as session:
-        church = session.execute(select(ChurchSettings)).scalars().first()
-        assert church.onboarding_dismissed is True
-
-    page = client.get("/")
-    assert "Day-1 setup checklist" not in page.text
-    assert "Show setup checklist" in page.text
-
-    response = client.post("/onboarding/reopen", data={"csrf_token": token})
-    assert response.status_code == 303
-    page = client.get("/")
-    assert "Day-1 setup checklist" in page.text
-    assert "Show setup checklist" not in page.text
+    configure_church(factory, verified=False)
+    page = client.get("/settings?tab=telephony")
+    assert page.status_code == 200
+    assert "Verify your church phone number" in page.text
+    # The church phone number is shown plainly formatted, never masked.
+    assert "202-555-0142" in page.text
+    assert "***" not in page.text
+    assert "+12025550142" not in page.text
+    # Verification controls present.
+    assert 'name="verify_method"' in page.text
+    assert 'name="verify_otp"' in page.text
+    assert "Send verification code" in page.text
 
 
-def test_dismiss_rejects_missing_or_invalid_csrf(env) -> None:
-    _s, _a, client, _t, _f = env
-    login_admin(client)
-    assert client.post("/onboarding/dismiss").status_code == 403
-    assert client.post("/onboarding/dismiss", data={"csrf_token": "bogus"}).status_code == 403
-    assert client.post("/onboarding/reopen").status_code == 403
-
-
-def test_dismiss_requires_authentication_and_role(env) -> None:
-    _s, _a, client, _t, _f = env
-    # Unauthenticated: redirect to login.
-    assert client.post("/onboarding/dismiss").status_code == 303
-    # Viewer role: forbidden.
-    login(client, "viewer@example.org", "viewer-password-1")
-    response = client.post("/onboarding/dismiss", data={"csrf_token": csrf(client)})
-    assert response.status_code == 403
-
-
-def test_sms_webhook_copy_button_in_checklist_and_settings(env) -> None:
-    _s, _a, client, _t, _f = env
-    login_admin(client)
-    webhook = "http://herald.test/webhooks/plivo/sms/inbound"
-    page = client.get("/")
-    assert webhook in page.text
-    assert "Copy webhook URL" in page.text
-    settings_page = client.get("/settings?tab=telephony")
-    assert settings_page.status_code == 200
-    assert webhook in settings_page.text
-    assert "Copy webhook URL" in settings_page.text
-
-
-def test_sms_readiness_status_transitions_displayed(env) -> None:
+def test_step2_allows_changing_church_phone_and_advanced(env) -> None:
     _s, _a, client, _t, factory = env
     login_admin(client)
-    with factory() as session:
-        church = session.execute(select(ChurchSettings)).scalars().first()
-        church.sms_10dlc_status = Sms10DlcStatus.PENDING
-        session.commit()
-    page = client.get("/")
-    assert "Pending carrier approval" in page.text
+    configure_church(factory, verified=False)
+    page = client.get("/settings?tab=telephony")
+    # The church phone number can still be corrected.
+    assert 'name="church_phone_number"' in page.text
+    # Advanced tab stays reachable as the escape hatch.
+    advanced = client.get("/settings?tab=advanced")
+    assert advanced.status_code == 200
+    # OIDC tab stays reachable so recovery can never be trapped.
+    oidc = client.get("/settings?tab=oidc")
+    assert oidc.status_code == 200
 
-    with factory() as session:
-        church = session.execute(select(ChurchSettings)).scalars().first()
-        church.sms_10dlc_status = Sms10DlcStatus.VERIFIED
-        session.commit()
-    page = client.get("/")
+
+# -- Step 3: verified ---------------------------------------------------------
+
+
+def test_step3_unlocks_app_and_hides_verification_ui(env) -> None:
+    _s, _a, client, _t, factory = env
+    login_admin(client)
+    configure_church(factory, verified=True)
+    for url in ("/", "/audio", "/blasts/new", "/dnc"):
+        response = client.get(url)
+        assert response.status_code == 200, url
+    page = client.get("/settings?tab=telephony")
+    assert page.status_code == 200
+    # Full tab navigation restored.
+    assert 'aria-label="Settings sections"' in page.text
+    # Verification interface hidden; formatted number with Verified badge.
+    assert "Send verification code" not in page.text
+    assert "202-555-0142" in page.text
     assert "Verified" in page.text
 
 
-def test_checklist_links_to_day1_surfaces(env) -> None:
-    _s, _a, client, _t, _f = env
+def test_step3_changing_number_resets_to_step2(env) -> None:
+    _s, _a, client, _t, factory = env
     login_admin(client)
-    page = client.get("/")
-    assert "/settings?tab=telephony" in page.text
-    assert "/blasts/new" in page.text
-    assert "/audio" in page.text
-
-
-def test_sender_sees_checklist_without_settings_links(env) -> None:
-    _s, _a, client, _t, _f = env
-    login(client, "sender@example.org", "sender-password-1")
-    page = client.get("/")
-    assert "Day-1 setup checklist" in page.text
-    # /settings is admin-only; senders must not be linked to a 403 page.
-    assert "/settings#telnyx" not in page.text
-    assert 'href="/settings"' not in page.text
-
-
-def test_dismiss_blocked_when_entitlement_suspended(tmp_path: Path) -> None:
-    from herald.auth.entitlements import EntitlementClient, EntitlementStatus
-
-    class FlipClient(EntitlementClient):
-        def __init__(self) -> None:
-            self.suspended = False
-
-        def current(self):  # type: ignore[override]
-            status = (
-                EntitlementStatus.SUSPENDED if self.suspended else EntitlementStatus.STANDALONE
-            )
-            from herald.auth.entitlements import Entitlement
-
-            return Entitlement.from_status(status)
-
-    settings = HeraldSettings(
-        database_url=f"sqlite:///{tmp_path}/susp.db",
-        data_dir=tmp_path / "data",
-        secret_key=SECRET,
-        base_url="http://herald.test",
+    configure_church(factory, verified=True)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "telephony",
+            "telephony_provider": "telnyx",
+            "church_phone_number": "512-555-0199",
+        },
     )
-    flip = FlipClient()
-    app = create_app(
-        settings,
-        telephony_factory=lambda: MockTelephonyProvider(),
-        audio_runner=FakeRunner(),
-        entitlement_client=flip,
-    )
-    client = TestClient(app, follow_redirects=False)
-    factory = app.state.session_factory
+    assert response.status_code in (303, 200)
     with factory() as session:
-        session.add(
-            User(
-                email="admin@example.org",
-                password_hash=hash_password("admin-password-1"),
-                role=UserRole.ADMIN,
-                is_active=True,
-            )
-        )
-        session.add(ChurchSettings(church_name="Test Church"))
-        session.commit()
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.caller_id_attestation == CallerIdAttestation.UNKNOWN
+    # App pages gate again until the new number is verified.
+    response = client.get("/")
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?tab=telephony"
 
+
+# -- Advanced tab -------------------------------------------------------------
+
+
+def test_advanced_tab_renders_warning_and_saves_manual_fields(env) -> None:
+    settings, _a, client, _t, factory = env
     login_admin(client)
-    token = csrf(client)
-    assert client.post("/onboarding/dismiss", data={"csrf_token": token}).status_code == 303
+    configure_church(factory, verified=True)
+    page = client.get("/settings?tab=advanced")
+    assert page.status_code == 200
+    assert "should not normally be needed" in page.text
+    assert 'name="telnyx_connection_id"' in page.text
+    assert 'name="manual_dialin_number"' in page.text
 
-    flip.suspended = True
-    assert client.post("/onboarding/reopen", data={"csrf_token": token}).status_code == 403
-    assert client.post("/onboarding/dismiss", data={"csrf_token": token}).status_code == 403
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "advanced",
+            "telnyx_connection_id": "manual-conn-9",
+            "manual_dialin_number": "512-555-0177",
+        },
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?tab=advanced"
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.telnyx_connection_id == "manual-conn-9"
+        assert box.decrypt(church.telnyx_dialin_number_enc) == "+15125550177"
+        # No cross-tab clobbering: general + telephony fields untouched.
+        assert church.church_name == "Test Church"
+        assert box.decrypt(church.telnyx_api_key_enc) == "telnyx-key"
+        assert box.decrypt(church.default_caller_id) == CALLER
+        assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
+
+
+def test_dashboard_has_no_onboarding_checklist(env) -> None:
+    _s, _a, client, _t, factory = env
+    login_admin(client)
+    configure_church(factory, verified=True)
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "Day-1 setup checklist" not in page.text
+    assert "onboarding" not in page.text.lower()

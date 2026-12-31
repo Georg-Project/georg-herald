@@ -21,6 +21,7 @@ from herald.db.models import (
     Blast,
     BlastChannel,
     BlastStatus,
+    CallerIdAttestation,
     ChurchSettings,
     User,
     UserRole,
@@ -84,10 +85,12 @@ def make_env(tmp_path: Path, *, sms_enabled: bool):
         session.add(
             ChurchSettings(
                 church_name="Test Church",
+                telephony_provider="plivo",
                 default_caller_id=box.encrypt(CALLER),
                 sms_from_number=box.encrypt(CALLER),
                 plivo_auth_id_enc=box.encrypt("auth-id"),
                 plivo_auth_token_enc=box.encrypt("auth-token"),
+                caller_id_attestation=CallerIdAttestation.VERIFIED_EXTERNAL,
             )
         )
         session.commit()
