@@ -147,6 +147,7 @@ class ChurchSettings(Base):
     telnyx_api_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     telnyx_connection_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     telnyx_public_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    telnyx_dialin_number_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     realm_config_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     last_sms_reconciled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

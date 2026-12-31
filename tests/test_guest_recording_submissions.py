@@ -748,7 +748,7 @@ def test_migration_0008_schema_and_config_bounds(tmp_path: Path) -> None:
 
     conn = sqlite3.connect(str(db_path))
     version = conn.execute("select version_num from alembic_version").fetchone()[0]
-    assert version == "0009_telnyx_provider"
+    assert version == "0010_telnyx_dialin_number"
     church_columns = {r[1] for r in conn.execute("PRAGMA table_info(church_settings)")}
     assert {
         "standing_phone_enabled",

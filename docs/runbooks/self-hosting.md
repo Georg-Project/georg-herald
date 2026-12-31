@@ -60,23 +60,24 @@ Herald supports two bring-your-own telephony providers: **Telnyx** (default) and
 
 ## BYO Telnyx onboarding (primary path)
 
-1. In the Telnyx portal (Mission Control → Auth), create or copy an **API key**, plus the account's **public key** (Ed25519 webhook signing key, base64) for webhook verification.
-2. Enter both in **Settings → BYO Telnyx credentials** and save. Keys are encrypted at rest and never displayed again.
-3. Click **Auto-configure Telnyx account** in the Telnyx settings card. Herald idempotently creates (or updates) on your Telnyx account:
+1. In the Telnyx portal (Mission Control → Keys & Credentials), create or copy an **API key**.
+2. In **Settings → BYO Telnyx credentials**, enter the API key and the church's ordinary US phone number (for example `(512) 555-0100`; Herald normalizes 10-digit, 11-digit, and `+1` forms automatically). The church number is encrypted and remembered immediately, but remains unverified until the OTP flow below.
+3. Click **Auto-configure Telnyx account**. Herald fetches the account webhook Public Key automatically and idempotently creates (or updates) on your Telnyx account:
    - the outbound voice profile `Georg Herald Outbound` (US-only),
    - the Call Control application `Georg Herald Voice` with its webhook pointed at this installation — its id is saved as your connection ID automatically,
    - the TeXML dial-in application `Georg Herald Dial-In` pointed at this installation's dial-in answer URL.
-   Optionally enter your dial-in DID to bind it to the TeXML application in the same click, or a custom wake URL (e.g. the Lambda `/telnyx/answer` wake endpoint) if dial-in calls should wake a sleeping host first. Re-clicking is safe: existing same-named applications are patched, never duplicated. If auto-configure reports an authentication error, re-check the API key; other errors point at the Telnyx portal.
-   *Manual alternative:* create the Call Control application yourself, paste the read-only **Call Control webhook URL** (`{HERALD_BASE_URL}/webhooks/telnyx/voice/events`) into it, and copy its connection id into Settings.
-4. Voice caller ID: use a Telnyx-owned DID, or verify the church office number in-app under **Settings → Voice caller ID → Verify church office number** — enter the E.164 number, pick **Call** or **SMS**, optionally enter a DTMF extension (for office phone trees), click **Send verification code**, then enter the code Telnyx delivers and click **Confirm & set as Caller ID**. On success the number is saved as the default caller ID automatically.
-6. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
+   Herald then handles the dial-in number. If the Telnyx account has no existing numbers, it automatically buys the closest available US local number to the church number and binds it to the TeXML app. If the account already has numbers, Herald shows an inline picker instead: choose an existing number or choose purchase of the closest new local number, then click **Confirm number**. Re-running is safe: same-named applications are patched, never duplicated. Inline replacement keys are saved only after this auto-configuration succeeds.
+   *Advanced/manual alternative:* open **Advanced / manual Telnyx setup** to override the Public Key, connection ID, custom TeXML wake URL (e.g. the Lambda `/telnyx/answer` wake endpoint), or manually bind a specific dial-in number.
+4. Voice caller ID: use a provider-owned number you control, or verify the church office number in-app under **Settings → Voice caller ID → Verify church office number**. The remembered church phone number is pre-filled; pick **Call** or **SMS**, optionally enter a DTMF extension (for office phone trees), click **Send verification code**, then enter the code Telnyx delivers and click **Confirm & set as Caller ID**. On success the number becomes the verified default caller ID automatically.
+5. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
 
-### Telnyx dial-in phone recording (optional)
+### Telnyx dial-in phone recording
 
-1. Rent or choose a Telnyx DID and create a **TeXML application** in the Telnyx portal.
-2. Set `HERALD_DIALIN_NUMBER` to that number.
-3. Point the TeXML application's **voice URL** at the read-only **TeXML dial-in answer URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`) with method `POST`, and assign the application to the DID.
-4. The IVR flow is identical to the Plivo flow: one-time or standing 6-digit codes, record up to 300 seconds, `1` listen, `2` re-record, `3` save with a spoken 3-digit confirmation number.
+Auto-configure normally completes dial-in recording with no environment edit: Herald stores the chosen or purchased DID encrypted in church settings, `/audio` displays it, and the TeXML application is already bound. `HERALD_DIALIN_NUMBER` is now only an explicit operator override; when it is set, auto-configure keeps the legacy behavior of binding that number if it already exists on the Telnyx account.
+
+Manual portal setup remains available for unusual cases: rent or choose a Telnyx DID, create a **TeXML application**, point its **voice URL** at the read-only **TeXML dial-in answer URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`) with method `POST`, assign the application to the DID, and either set `HERALD_DIALIN_NUMBER` or use the Advanced manual-dial-in field in Settings.
+
+The IVR flow is identical to the Plivo flow: one-time or standing 6-digit codes, record up to 300 seconds, `1` listen, `2` re-record, `3` save with a spoken 3-digit confirmation number.
 
 
 ## BYO Plivo onboarding (legacy installations only)

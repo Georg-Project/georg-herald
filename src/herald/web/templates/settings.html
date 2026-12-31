@@ -58,13 +58,26 @@
   <p class="muted">This installation is currently using Plivo. Save your Telnyx credentials below, then check the box to migrate this installation to Telnyx (one-way; the Plivo UI stays hidden afterwards).</p>
   <label><input type="checkbox" name="switch_to_telnyx" value="1"> Switch this installation to Telnyx</label>
   {% endif %}
-  <p class="muted">Paste your Telnyx API Key (from Mission Control → Keys &amp; Credentials), then click <strong>Auto-configure Telnyx account</strong> — Herald will fetch your webhook Public Key and configure your voice apps automatically. Credentials are encrypted at rest and never displayed after saving.</p>
+  <p class="muted">Paste your Telnyx API Key (from Mission Control → Keys &amp; Credentials) and enter the church's phone number. Herald remembers the church number, fetches your webhook Public Key, configures your voice apps, and uses the closest available local dial-in number. Credentials and phone numbers are encrypted at rest.</p>
   <label>API Key {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="telnyx_api_key" placeholder="{{ '(unchanged)' if telnyx_configured else '' }}" autocomplete="new-password">
-  <label>Dial-in number to bind (E.164, optional)</label>
-  <input type="tel" name="autoconfigure_did" placeholder="+1XXXXXXXXXX" value="{{ autoconfigure_did or '' }}">
+  <label>Church phone number</label>
+  <input type="tel" name="church_phone_number" placeholder="(512) 555-0100" value="{{ church_phone_number_input or '' }}" autocomplete="tel">
+  {% if telnyx_dialin_number_masked %}<p class="muted">Current dial-in number: <strong>{{ telnyx_dialin_number_masked }}</strong></p>{% endif %}
+  {% if telnyx_did_options %}
+  <div class="card" style="margin-top: 0.75rem;">
+    <h3>Choose your Herald dial-in number</h3>
+    <p class="muted">Your Telnyx account already has phone numbers. Choose one to use for dial-in recording, or buy the closest new local number.</p>
+    {% for number in telnyx_did_options %}
+    <label><input type="radio" name="did_choice" value="{{ number.id }}"> Use existing number {{ number.phone_number }}</label>
+    {% endfor %}
+    <label><input type="radio" name="did_choice" value="buy_new"> Buy a new local number closest to your church's phone number (~$1/mo)</label>
+  </div>
+  {% endif %}
   <details style="margin-top: 0.75rem;">
     <summary class="muted">Advanced / manual Telnyx setup</summary>
+    <label>Manual dial-in number to bind (optional)</label>
+    <input type="tel" name="autoconfigure_did" placeholder="(512) 555-0100" value="{{ autoconfigure_did or '' }}">
     <label>Public Key (Ed25519 webhook signing, base64) {% if telnyx_public_key_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
     <input type="password" name="telnyx_public_key" placeholder="{{ '(unchanged)' if telnyx_public_key_configured else '(auto-fetched by Auto-configure)' }}" autocomplete="new-password">
     <label>Call Control Connection ID {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
@@ -77,7 +90,7 @@
     <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
   </details>
   <div class="actions">
-    <button type="submit" formaction="/settings/telnyx/autoconfigure" class="secondary">Auto-configure Telnyx account</button>
+    <button type="submit" formaction="/settings/telnyx/autoconfigure" class="secondary">{% if telnyx_did_options %}Confirm number{% else %}Auto-configure Telnyx account{% endif %}</button>
   </div>
 </div>
 {% if telephony_provider == 'plivo' %}
@@ -92,16 +105,14 @@
 {% endif %}
 <div class="card">
   <h2>Voice caller ID</h2>
-  <label>Default caller ID (E.164)</label>
-  <input type="tel" name="default_caller_id" placeholder="+1XXXXXXXXXX" value="{{ default_caller_id_input or '' }}">
-  <p class="muted">Attestation A: use a Telnyx-owned DID you control. Attestation B: verify an external number you own via Telnyx's Verified Caller ID OTP flow. Leave blank to keep the current number.</p>
+  <p class="muted">Attestation A: use a provider-owned number you control. Attestation B: verify your church's existing office number via the Verified Caller ID OTP flow. The remembered church phone number stays unverified until this OTP flow completes.</p>
   {% if caller_id_masked %}<p>Current caller ID: <strong>{{ caller_id_masked }}</strong> ({{ attestation }})</p>{% endif %}
   <h3>Verify church office number</h3>
-  <p class="muted">Step 1: enter the number, choose how Telnyx should reach it, and send the verification code. Step 2: enter the code you receive and confirm — the number becomes your caller ID automatically. If your office phone rings through a phone tree, enter the DTMF extension Telnyx should dial.</p>
+  <p class="muted">Step 1: enter the number, choose how the telephony provider should reach it, and send the verification code. Step 2: enter the code you receive and confirm — the number becomes your caller ID automatically. If your office phone rings through a phone tree, enter the DTMF extension the provider should dial.</p>
   <div class="row">
     <div>
-      <label>Number to verify (E.164)</label>
-      <input type="tel" name="verify_number" placeholder="+1XXXXXXXXXX" value="{{ verify_number_input or '' }}">
+      <label>Number to verify</label>
+      <input type="tel" name="verify_number" placeholder="(512) 555-0100" value="{{ verify_number_input or '' }}">
     </div>
     <div>
       <label>Verification method</label>
@@ -130,8 +141,8 @@
 {% if sms_enabled %}
 <div class="card">
   <h2>SMS</h2>
-  <label>SMS from number (E.164)</label>
-  <input type="tel" name="sms_from_number" placeholder="+1XXXXXXXXXX" value="">
+  <label>SMS from number</label>
+  <input type="tel" name="sms_from_number" placeholder="(512) 555-0100" value="">
   {% if sms_from_masked %}<p>Current SMS number: <strong>{{ sms_from_masked }}</strong></p>{% endif %}
   <p>A2P 10DLC readiness:
     {% if ten_dlc_status == 'verified' %}<span class="badge ok">Verified</span>
@@ -139,9 +150,9 @@
     {% else %}<span class="badge neutral">Unconfigured</span>{% endif %}
   </p>
   {% if ten_dlc_detail %}<p class="muted">{{ ten_dlc_detail }}</p>{% endif %}
-  <label>Inbound SMS webhook URL — paste this into your Plivo console</label>
+  <label>Inbound SMS webhook URL — paste this into your telephony console</label>
   <div class="webhook-copy">
-    <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Plivo inbound SMS webhook URL" class="webhook-url">
+    <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Inbound SMS webhook URL" class="webhook-url">
     <button type="button" class="secondary copy-btn" data-copy="{{ sms_webhook_url }}" onclick="if(navigator.clipboard){navigator.clipboard.writeText(this.dataset.copy).then(()=>{this.textContent='Copied';}).catch(()=>{this.textContent='Copy failed — use the text field';});}else{this.textContent='Use the text field to copy';}">Copy webhook URL</button>
   </div>
   <div class="actions">
