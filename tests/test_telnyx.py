@@ -916,6 +916,8 @@ def test_legacy_plivo_install_can_migrate_to_telnyx(tmp_path: Path) -> None:
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
         church.telephony_provider = "plivo"
+        church.telnyx_api_key_enc = None
+        church.telnyx_connection_id = None
         session.commit()
     login_admin(client)
 
@@ -939,7 +941,7 @@ def test_legacy_plivo_install_can_migrate_to_telnyx(tmp_path: Path) -> None:
         church = session.execute(select(ChurchSettings)).scalar_one()
         assert church.telephony_provider == "plivo"
 
-    # With the checkbox the installation migrates to Telnyx.
+    # The checkbox alone is not enough without Telnyx credentials.
     response = client.post(
         "/settings",
         data={
@@ -948,6 +950,23 @@ def test_legacy_plivo_install_can_migrate_to_telnyx(tmp_path: Path) -> None:
             "church_name": "T",
             "telephony_provider": "plivo",
             "switch_to_telnyx": "1",
+        },
+    )
+    assert response.status_code in (303, 200)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.telephony_provider == "plivo"
+
+    # With credentials in place, the checkbox migrates to Telnyx.
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "church_name": "T",
+            "telephony_provider": "plivo",
+            "switch_to_telnyx": "1",
+            "telnyx_api_key": "api-key",
         },
     )
     assert response.status_code in (303, 200)

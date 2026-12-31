@@ -849,8 +849,21 @@ def create_ui_router(
             if plivo_auth_token.strip():
                 church.plivo_auth_token_enc = box.encrypt(plivo_auth_token.strip())
             provider_choice = telephony_provider.strip().lower()
-            if switch_to_telnyx.strip():
-                provider_choice = "telnyx"
+            if switch_to_telnyx.strip() and church.telephony_provider == "plivo":
+                # Migration is only safe once Telnyx credentials are in place
+                # (already saved or in this submission) and no blast is in
+                # flight — in-flight Plivo calls would otherwise be stranded.
+                telnyx_ready = bool(church.telnyx_api_key_enc or telnyx_api_key.strip()) and bool(
+                    (church.telnyx_connection_id or "").strip() or telnyx_connection_id.strip()
+                )
+                blasts_in_flight = int(
+                    session.execute(
+                        select(func.count())
+                        .select_from(Blast)
+                        .where(Blast.status.in_([BlastStatus.CONFIRMED, BlastStatus.RUNNING]))
+                    ).scalar_one()
+                )
+                provider_choice = "telnyx" if telnyx_ready and not blasts_in_flight else "plivo"
             if provider_choice == "telnyx":
                 church.telephony_provider = "telnyx"
             elif provider_choice == "plivo" and church.telephony_provider == "plivo":
