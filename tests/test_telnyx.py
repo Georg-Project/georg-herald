@@ -1134,6 +1134,7 @@ def autoconfigure_transport(
     with_did: bool = True,
     fail_status: int | None = None,
     order_status: int | None = None,
+    order_state: str = "success",
 ) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
     """Mock Telnyx API for auto-configuration.
 
@@ -1199,7 +1200,7 @@ def autoconfigure_transport(
         if path == "/v2/number_orders" and method == "POST":
             if order_status is not None:
                 return httpx.Response(order_status, json={"errors": [{"detail": "secret-detail"}]})
-            return httpx.Response(200, json={"data": {"id": "order-1"}})
+            return httpx.Response(200, json={"data": {"id": "order-1", "status": order_state}})
         if path == "/v2/public_key" and method == "GET":
             return httpx.Response(200, json={"data": {"public": "fetched-ed25519-public-key"}})
         return httpx.Response(404)
@@ -2021,3 +2022,46 @@ def test_caller_id_otp_confirm_marks_verified_cookie_number_not_prefilled_caller
         assert church.default_caller_id is not None
         assert box.decrypt(church.default_caller_id) == "+15125550199"
         assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
+
+
+def test_autoconfigure_pending_or_failed_number_order_does_not_activate_dialin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending or failed Telnyx number order must not persist or activate
+    an unfulfilled dial-in number."""
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+
+    pending_client, _ = autoconfigure_transport(
+        existing=False, with_did=False, order_state="pending"
+    )
+    patch_autoconfigure_client(monkeypatch, pending_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "church_phone_number": "512-555-0100"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "pending activation" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_dialin_number_enc is None
+
+    failed_client, _ = autoconfigure_transport(
+        existing=True, with_did=False, order_state="failure"
+    )
+    patch_autoconfigure_client(monkeypatch, failed_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "church_phone_number": "512-555-0100"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    assert "rejected the phone number order" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_dialin_number_enc is None

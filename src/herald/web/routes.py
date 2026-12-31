@@ -1149,6 +1149,7 @@ def create_ui_router(
             selected_did: str | None = None
             selected_did_masked: str | None = None
             did_purchased = False
+            did_order_pending = False
             choice = did_choice.strip()
             try:
                 if manual_did:
@@ -1181,12 +1182,15 @@ def create_ui_router(
                             raise TelnyxAutoconfigureError(
                                 "Telnyx did not return an available US local phone number."
                             )
-                        await provider.purchase_phone_number(
+                        _order_id, order_state = await provider.purchase_phone_number(
                             closest, result.texml_application_id
                         )
-                        selected_did = normalize_phone(closest) or closest
-                        selected_did_masked = mask_e164(selected_did)
-                        did_purchased = True
+                        if order_state == "success":
+                            selected_did = normalize_phone(closest) or closest
+                            selected_did_masked = mask_e164(selected_did)
+                            did_purchased = True
+                        else:
+                            did_order_pending = True
                     elif choice:
                         choice_normalized = normalize_phone(choice)
                         selected_row: dict[str, str] | None = None
@@ -1234,6 +1238,11 @@ def create_ui_router(
         if selected_did_masked:
             verb = "purchased and bound" if did_purchased else "bound"
             message += f" Dial-in number {selected_did_masked} {verb} to the TeXML app."
+        elif did_order_pending:
+            message += (
+                " A local phone number order was submitted to Telnyx and is pending activation; "
+                "re-run Auto-configure once active to finish binding it."
+            )
         for warning in result.warnings:
             message += f" {warning}"
         return flash_redirect(message)

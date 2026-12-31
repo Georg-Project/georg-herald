@@ -335,11 +335,15 @@ class ByoTelnyxProvider:
                         return phone_number
         return None
 
-    async def purchase_phone_number(self, phone_e164: str, connection_id: str) -> str:
+    async def purchase_phone_number(
+        self, phone_e164: str, connection_id: str
+    ) -> tuple[str, str]:
         """Order ``phone_e164`` and bind it to ``connection_id`` in one order.
 
-        Returns the Telnyx number-order id. Per Telnyx's number-order API, the
-        top-level ``connection_id`` is applied to purchased phone numbers.
+        Returns ``(order_id, status)`` where ``status`` is the lowercased
+        Telnyx order status (e.g. ``"success"`` or ``"pending"``). Raises
+        ``TelnyxAutoconfigureError`` if Telnyx reports a failed order or omits
+        the order id.
         """
         response = await self._config_request(
             "POST",
@@ -353,7 +357,13 @@ class ByoTelnyxProvider:
         order_id = str(data.get("id") or "") if isinstance(data, dict) else ""
         if not order_id:
             raise TelnyxAutoconfigureError("Telnyx did not return an id for the number order.")
-        return order_id
+        status = str(data.get("status") or "").strip().lower() if isinstance(data, dict) else ""
+        if status in ("failure", "failed"):
+            raise TelnyxAutoconfigureError(
+                "Telnyx rejected the phone number order. Check your account balance "
+                "and number settings in Mission Control."
+            )
+        return order_id, status
 
     async def bind_phone_number(self, phone_id: str, connection_id: str) -> None:
         """Bind an existing account phone-number resource to a connection."""
