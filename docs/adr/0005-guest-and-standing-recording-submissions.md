@@ -54,7 +54,7 @@ The shared-router standing webhook requires `standing_token`, `channel_id`, `cal
 
 ### Guardrails and retention
 
-Guest submission processing uses the existing `AudioService` validation/transcoding pipeline: 20 MB maximum, any ffmpeg-decodable audio or video container (format detected from magic bytes, not the filename extension), 16 kHz mono MP3, and `loudnorm` normalization.
+Guest submission processing uses the existing `AudioService` validation/transcoding pipeline: 20 MB maximum, any ffmpeg-decodable audio or video container (format detected from magic bytes, not the filename extension), 16 kHz mono MP3, leading/trailing silence trimming (0.2 s padding preserved), and `loudnorm` normalization.
 
 Three durable guardrails are configurable:
 

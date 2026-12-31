@@ -15,7 +15,18 @@ from herald.security.crypto import sign_media_token
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MB
 
-FFMPEG_ARGS = ("-ac", "1", "-ar", "16000", "-b:a", "64k", "-af", "loudnorm")
+# Silence trimming runs BEFORE loudnorm so leading/trailing silence cannot
+# skew loudness measurement. The areverse round-trip trims trailing silence
+# the same way as leading; start_silence=0.2 keeps 0.2 s of padding so the
+# first/last syllables are never clipped, and pauses mid-speech survive
+# because only start_periods=1 (the very first non-silence) is trimmed.
+SILENCE_TRIM = (
+    "silenceremove=start_periods=1:start_duration=0:start_threshold=-40dB:start_silence=0.2"
+    ",areverse,"
+    "silenceremove=start_periods=1:start_duration=0:start_threshold=-40dB:start_silence=0.2"
+    ",areverse"
+)
+FFMPEG_ARGS = ("-ac", "1", "-ar", "16000", "-b:a", "64k", "-af", f"{SILENCE_TRIM},loudnorm")
 
 
 class AudioValidationError(ValueError):
@@ -111,9 +122,13 @@ class AudioService:
             raise AudioValidationError("file does not contain decodable audio")
 
     def check_decodable(self, dest: Path) -> float | None:
-        """Probe a transcoded file, rejecting zero-duration (undecodable) output."""
+        """Probe a transcoded file, rejecting missing/zero-duration output.
+
+        An unprobeable file (``None``) means ffmpeg produced no playable
+        audio stream — e.g. an all-silence recording trimmed to nothing.
+        """
         duration = self.probe_duration(dest)
-        if duration is not None and duration <= 0:
+        if duration is None or duration <= 0:
             raise AudioValidationError("file does not contain decodable audio")
         return duration
 

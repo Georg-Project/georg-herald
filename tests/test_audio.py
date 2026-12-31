@@ -90,7 +90,7 @@ def test_transcode_and_duration_persisted(session_and_settings) -> None:
     ffmpeg_cmd = next(c for c in runner.commands if c[0] == "ffmpeg")
     assert "-ac" in ffmpeg_cmd and "1" in ffmpeg_cmd
     assert "-ar" in ffmpeg_cmd and "16000" in ffmpeg_cmd
-    assert "loudnorm" in ffmpeg_cmd
+    assert any("loudnorm" in arg for arg in ffmpeg_cmd)
 
 
 def test_ffmpeg_hardening_flags(session_and_settings) -> None:
@@ -219,6 +219,69 @@ def test_real_ffmpeg_rejects_plaintext(session_and_settings) -> None:
     service = AudioService(settings)
     with pytest.raises(AudioValidationError):
         service.save(session, "notes.txt", b"just plain text, no audio", AudioSource.UPLOAD)
+
+
+def test_real_ffmpeg_trims_leading_and_trailing_silence(
+    session_and_settings, tmp_path
+) -> None:
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    src = tmp_path / "padded.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "aevalsrc=0:d=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-f", "lavfi", "-i", "aevalsrc=0:d=2",
+            "-filter_complex", "concat=n=3:v=0:a=1",
+            str(src),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    session, settings = session_and_settings
+    service = AudioService(settings)
+    asset = service.save(session, "padded.wav", src.read_bytes(), AudioSource.UPLOAD)
+    # 1 s of tone plus ~0.2 s padding on each side; the 2 s silence blocks are gone.
+    assert asset.duration_seconds == pytest.approx(1.4, abs=0.35)
+
+
+def test_real_ffmpeg_rejects_all_silence(session_and_settings, tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    src = tmp_path / "silence.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "aevalsrc=0:d=2", str(src)],
+        check=True,
+        capture_output=True,
+    )
+    session, settings = session_and_settings
+    service = AudioService(settings)
+    with pytest.raises(AudioValidationError):
+        service.save(session, "silence.wav", src.read_bytes(), AudioSource.UPLOAD)
+    audio_dir = settings.data_dir / "audio"
+    assert not [p for p in audio_dir.iterdir() if p.suffix in {".mp3", ".orig"}]
+
+
+def test_silence_trim_filter_order(session_and_settings) -> None:
+    session, settings = session_and_settings
+    runner = FakeRunner()
+    service = AudioService(settings, runner=runner)
+    service.save(session, "greeting.wav", b"fake-wav", AudioSource.UPLOAD)
+    ffmpeg_cmd = next(c for c in runner.commands if c[0] == "ffmpeg")
+    af = ffmpeg_cmd[ffmpeg_cmd.index("-af") + 1]
+    # loudnorm must run after silence trimming so silence cannot skew measurement
+    assert af.index("silenceremove") < af.index("loudnorm")
+    assert af.count("silenceremove") == 2
+    assert af.count("areverse") == 2
+    assert "start_threshold=-40dB" in af
+    assert "start_silence=0.2" in af
 
 
 def test_signed_media_url_roundtrip(session_and_settings) -> None:
