@@ -252,11 +252,23 @@ def plivo_signature(
     token: str,
     nonce: str,
 ) -> str:
+    """Sign with Plivo's documented V3 canonicalization (independent reimplementation)."""
+    parsed = urllib.parse.urlsplit(url)
+    base = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, urllib.parse.unquote(parsed.path), "", "")
+    )
+    query_map = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    query_pairs = "&".join(
+        f"{key}={query_map[key][0]}" for key in sorted(query_map)
+    )
     params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
-    base = url
+    if query_pairs or params:
+        base += f"?{query_pairs}"
+    if query_pairs and params:
+        base += "."
     for key in sorted(params):
         base += f"{key}{params[key]}"
-    base += nonce
+    base += f".{nonce}"
     digest = hmac.new(token.encode(), base.encode(), hashlib.sha256).digest()
     return base64.b64encode(digest).decode()
 
@@ -352,6 +364,29 @@ def test_plivo_configured_token_rejects_bad_signature(
     token = "test-only-plivo-token"
     monkeypatch.setenv("PLIVO_AUTH_TOKEN", token)
     forged = signed_plivo_event(token, signature="bad-signature")
+
+    result = wake.lambda_handler(forged, None)
+
+    assert result["statusCode"] == 403
+
+
+def test_plivo_configured_token_rejects_legacy_concatenation_signature(
+    wake: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Herald's pre-fix concatenation (no separators) must not validate."""
+    token = "test-only-plivo-token"
+    nonce = "nonce-123"
+    monkeypatch.setenv("PLIVO_AUTH_TOKEN", token)
+    body = urllib.parse.urlencode({"CallUUID": "call-1", "From": SYNTHETIC_PHONE}).encode()
+    params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
+    url = "https://wake.lambda-url.example.test/plivo/answer?attempt=1"
+    legacy_base = url
+    for key in sorted(params):
+        legacy_base += f"{key}{params[key]}"
+    legacy_base += nonce
+    digest = hmac.new(token.encode(), legacy_base.encode(), hashlib.sha256).digest()
+    legacy_signature = base64.b64encode(digest).decode()
+    forged = signed_plivo_event(token, signature=legacy_signature, nonce=nonce)
 
     result = wake.lambda_handler(forged, None)
 

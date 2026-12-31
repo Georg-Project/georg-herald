@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
 
@@ -243,13 +244,27 @@ class ByoPlivoProvider:
         )
 
     @staticmethod
-    def compute_signature_v3(url: str, nonce: str, auth_token: str) -> str:
-        """Compute Plivo X-Plivo-Signature-V3 for a POST with no params.
+    def compute_signature_v3(
+        url: str,
+        nonce: str,
+        auth_token: str,
+        params: dict[str, str] | None = None,
+    ) -> str:
+        """Compute Plivo's documented ``X-Plivo-Signature-V3`` for a POST webhook.
 
-        For GET/POST-with-params the full algorithm sorts parameters; this helper
-        covers the common no-parameter case and the verification entry point.
+        Canonicalization follows Plivo's official V3 specification:
+
+        1. Percent-decode the URL path and drop the query string.
+        2. Sort query parameters by key as ``k=v`` pairs joined by ``&`` (only the
+           first value of a repeated key is signed).
+        3. If a query string or POST parameters exist, append ``?`` plus the
+           sorted query string. If both exist, append a ``.`` separator before
+           the POST parameter string.
+        4. Append POST parameters as sorted ``key`` + ``value`` concatenations.
+        5. Append ``.{nonce}`` (dot separator before the nonce).
+        6. HMAC-SHA256 with the auth token, base64-encoded.
         """
-        base = url + nonce
+        base = canonical_v3_base_string(url, params) + f".{nonce}"
         digest = hmac.new(auth_token.encode(), base.encode(), hashlib.sha256).digest()
         return base64.b64encode(digest).decode()
 
@@ -264,17 +279,63 @@ class ByoPlivoProvider:
     ) -> bool:
         """Verify a Plivo webhook signature (constant-time compare).
 
-        Uses V3 (nonce-based HMAC-SHA256) when a nonce is given, otherwise falls
-        back to the V2 scheme over url + sorted POST parameters.
+        Uses Plivo's documented V3 scheme (see :func:`canonical_v3_base_string`)
+        when a nonce is given, otherwise falls back to the legacy V2 scheme over
+        ``url`` + sorted POST parameters. Plivo may send several comma-separated
+        signatures in ``X-Plivo-Signature-V3`` during rotation; any one match is
+        accepted. Fails closed on a missing or invalid signature.
         """
-        if not signature:
-            return False
+        return verify_webhook_signature(url, body, signature, auth_token, nonce, params)
+
+
+def canonical_v3_base_string(url: str, params: dict[str, str] | None = None) -> str:
+    """Build Plivo's documented V3 POST canonical base string (before the nonce).
+
+    See :meth:`ByoPlivoProvider.compute_signature_v3` for the full algorithm.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    decoded_path = urllib.parse.unquote(parsed.path)
+    base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, decoded_path, "", ""))
+    query_map = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    query_pairs = "&".join(
+        f"{key}={query_map[key][0] if query_map[key] else ''}" for key in sorted(query_map)
+    )
+    post_params = params or {}
+    if query_pairs or post_params:
+        base += f"?{query_pairs}"
+    if query_pairs and post_params:
+        base += "."
+    for key in sorted(post_params):
+        base += f"{key}{post_params[key]}"
+    return base
+
+
+def verify_webhook_signature(
+    url: str,
+    body: bytes,
+    signature: str | None,
+    auth_token: str,
+    nonce: str | None = None,
+    params: dict[str, str] | None = None,
+) -> bool:
+    """Instance-free Plivo webhook signature verification.
+
+    Implements the documented V3 scheme when ``nonce`` is present and the legacy
+    V2 scheme otherwise. See :meth:`ByoPlivoProvider.verify_webhook_signature`.
+    """
+    if not signature:
+        return False
+    if nonce is not None:
+        expected = ByoPlivoProvider.compute_signature_v3(url, nonce, auth_token, params)
+    else:
         base = url
         if params:
             for key in sorted(params):
                 base += f"{key}{params[key]}"
-        if nonce is not None:
-            base += nonce
         digest = hmac.new(auth_token.encode(), base.encode(), hashlib.sha256).digest()
         expected = base64.b64encode(digest).decode()
-        return hmac.compare_digest(expected, signature)
+    return any(
+        hmac.compare_digest(expected, candidate.strip())
+        for candidate in signature.split(",")
+        if candidate.strip()
+    )
