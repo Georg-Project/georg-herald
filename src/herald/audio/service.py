@@ -20,7 +20,12 @@ DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MB
 # the same way as leading; start_silence=0.2 keeps 0.2 s of padding so the
 # first/last syllables are never clipped, and pauses mid-speech survive
 # because only start_periods=1 (the very first non-silence) is trimmed.
+# `aformat` first forces 16 kHz mono before the silenceremove/areverse chain:
+# areverse buffers the whole stream in memory, so without this a multi-minute
+# stereo upload (which can fit under 20 MB compressed) would buffer at the
+# source sample rate and could exhaust host RAM.
 SILENCE_TRIM = (
+    "aformat=sample_rates=16000:channel_layouts=mono,"
     "silenceremove=start_periods=1:start_duration=0:start_threshold=-40dB:start_silence=0.2"
     ",areverse,"
     "silenceremove=start_periods=1:start_duration=0:start_threshold=-40dB:start_silence=0.2"
