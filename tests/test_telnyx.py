@@ -107,11 +107,9 @@ def mock_transport() -> tuple[httpx.AsyncClient, list[httpx.Request]]:
         if path.startswith("/v2/messaging_profiles/"):
             return httpx.Response(200, json={"data": []})
         if path == "/v2/verified_numbers" and request.method == "POST":
-            return httpx.Response(200, json={"data": {"phone_number": "+12025550141"}})
+            return httpx.Response(200, json={"data": {"phone_number": PHONE1}})
         if path == "/v2/verified_numbers" and request.method == "GET":
-            return httpx.Response(
-                200, json={"data": [{"phone_number": "+12025550141"}]}
-            )
+            return httpx.Response(200, json={"data": [{"phone_number": PHONE1}]})
         if "/actions/verify" in path:
             return httpx.Response(200, json={"data": {}})
         return httpx.Response(404)
@@ -1163,7 +1161,7 @@ def autoconfigure_transport(
         if path == "/v2/call_control_applications":
             if method == "GET":
                 rows = (
-                    [{"id": cc_id, "friendly_name": "Georg Herald Voice"}] if existing else []
+                    [{"id": cc_id, "application_name": "Georg Herald Voice"}] if existing else []
                 )
                 return httpx.Response(200, json={"data": rows})
             return httpx.Response(200, json={"data": {"id": cc_id}})
@@ -1172,7 +1170,13 @@ def autoconfigure_transport(
         if path == "/v2/texml_applications":
             if method == "GET":
                 rows = (
-                    [{"id": texml_id, "friendly_name": "Georg Herald Dial-In"}]
+                    [
+                        {
+                            "id": texml_id,
+                            "friendly_name": "Georg Herald Dial-In",
+                            "voice_url": "https://lambda.example.org/telnyx/answer",
+                        }
+                    ]
                     if existing
                     else []
                 )
@@ -1185,7 +1189,7 @@ def autoconfigure_transport(
                 [{"id": "pn-1", "phone_number": "+12025550143"}] if with_did else []
             )
             return httpx.Response(200, json={"data": rows})
-        if path == "/v2/phone_numbers/pn-1/voice":
+        if path == "/v2/phone_numbers/pn-1":
             return httpx.Response(200, json={"data": {"id": "pn-1"}})
         return httpx.Response(404)
 
@@ -1216,6 +1220,7 @@ async def test_autoconfigure_creates_all_resources_and_binds_did() -> None:
     assert ovp["whitelisted_destinations"] == ["US"]
     assert ovp["enabled"] is True
     cc = posts[("POST", "/v2/call_control_applications")]
+    assert cc["application_name"] == "Georg Herald Voice"
     assert cc["webhook_event_url"] == "https://herald.example.org/webhooks/telnyx/voice/events"
     assert cc["webhook_api_version"] == "2"
     assert cc["outbound"]["outbound_voice_profile_id"] == "ovp-1"
@@ -1223,7 +1228,7 @@ async def test_autoconfigure_creates_all_resources_and_binds_did() -> None:
     assert texml["voice_url"] == (
         "https://herald.example.org/webhooks/telnyx/voice/record/answer"
     )
-    voice = posts[("PATCH", "/v2/phone_numbers/pn-1/voice")]
+    voice = posts[("PATCH", "/v2/phone_numbers/pn-1")]
     assert voice["connection_id"] == "texml-app-1"
 
 
@@ -1508,3 +1513,38 @@ def test_settings_caller_id_verify_requires_csrf(tmp_path: Path) -> None:
         },
     )
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_autoconfigure_rerun_preserves_custom_wake_url() -> None:
+    """A rerun with the wake field blank must not clobber a custom wake URL."""
+    client, requests = autoconfigure_transport(existing=True)
+    provider = ByoTelnyxProvider("key", "", client=client)
+    await provider.autoconfigure("https://herald.example.org")
+    texml_patches = [
+        json.loads(r.content)
+        for r in requests
+        if r.method == "PATCH" and r.url.path == "/v2/texml_applications/texml-app-1"
+    ]
+    assert texml_patches
+    assert texml_patches[-1]["voice_url"] == "https://lambda.example.org/telnyx/answer"
+
+
+def test_verification_cookie_does_not_expose_phone_number(tmp_path: Path) -> None:
+    """Telnyx uses the phone number as its verification id; the round-trip
+    cookie and hidden input must carry it encrypted, never raw."""
+    _settings, _app, client, _factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "initiate_caller_id",
+            "verify_number": PHONE1,
+        },
+    )
+    assert response.status_code == 303
+    cookie = client.cookies.get("herald_cid_verification") or ""
+    assert cookie
+    assert PHONE1 not in cookie
+    assert PHONE1.lstrip("+") not in cookie

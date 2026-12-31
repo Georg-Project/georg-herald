@@ -132,14 +132,22 @@ class ByoTelnyxProvider:
         name: str,
         create_payload: dict[str, Any],
         update_payload: dict[str, Any],
-    ) -> tuple[str, bool]:
-        """Idempotently find by exact name or create, then patch to the desired state."""
+        *,
+        name_field: str = "friendly_name",
+    ) -> tuple[str, bool, dict[str, Any]]:
+        """Idempotently find by exact name or create, then patch to the desired state.
+
+        Returns ``(id, created, existing_row)``; ``existing_row`` is empty when
+        the application was just created.
+        """
         listing = await self._config_request("GET", collection)
         rows = listing.json().get("data") or []
         existing_id = ""
+        existing_row: dict[str, Any] = {}
         for row in rows if isinstance(rows, list) else []:
-            if isinstance(row, dict) and str(row.get("friendly_name") or "") == name:
+            if isinstance(row, dict) and str(row.get(name_field) or "") == name:
                 existing_id = str(row.get("id") or "")
+                existing_row = row
                 break
         if not existing_id:
             created = await self._config_request("POST", collection, create_payload)
@@ -149,9 +157,9 @@ class ByoTelnyxProvider:
                 raise TelnyxAutoconfigureError(
                     f"Telnyx did not return an id when creating '{name}'."
                 )
-            return existing_id, True
+            return existing_id, True, {}
         await self._config_request("PATCH", f"{collection}/{existing_id}", update_payload)
-        return existing_id, False
+        return existing_id, False, existing_row
 
     async def autoconfigure(
         self,
@@ -203,8 +211,13 @@ class ByoTelnyxProvider:
             "webhook_api_version": "2",
             "outbound": {"outbound_voice_profile_id": ovp_id},
         }
-        cc_id, cc_created = await self._find_or_create_application(
-            "call_control_applications", "Georg Herald Voice", cc_payload, cc_payload
+        cc_payload["application_name"] = cc_payload.pop("friendly_name")
+        cc_id, cc_created, _cc_row = await self._find_or_create_application(
+            "call_control_applications",
+            "Georg Herald Voice",
+            cc_payload,
+            cc_payload,
+            name_field="application_name",
         )
 
         answer_url = dialin_answer_url or f"{base}/webhooks/telnyx/voice/record/answer"
@@ -212,9 +225,21 @@ class ByoTelnyxProvider:
             "friendly_name": "Georg Herald Dial-In",
             "voice_url": answer_url,
         }
-        texml_id, texml_created = await self._find_or_create_application(
+        texml_id, texml_created, texml_row = await self._find_or_create_application(
             "texml_applications", "Georg Herald Dial-In", texml_payload, texml_payload
         )
+        if (
+            not texml_created
+            and dialin_answer_url is None
+            and str(texml_row.get("voice_url") or "") not in ("", answer_url)
+        ):
+            # A rerun with the wake-URL field blank must not clobber a custom
+            # wake URL (e.g. the Lambda wake endpoint) set on a previous run.
+            restore_payload = dict(texml_payload)
+            restore_payload["voice_url"] = str(texml_row.get("voice_url"))
+            await self._config_request(
+                "PATCH", f"texml_applications/{texml_id}", restore_payload
+            )
 
         bound_did_masked: str | None = None
         if dialin_number:
@@ -257,8 +282,10 @@ class ByoTelnyxProvider:
                 "bind it to the TeXML application manually in the Telnyx portal."
             )
             return None
+        # ``connection_id`` is a property of the phone number resource itself;
+        # the /voice sub-resource does not accept it (Telnyx OpenAPI spec).
         await self._config_request(
-            "PATCH", f"phone_numbers/{phone_id}/voice", {"connection_id": texml_app_id}
+            "PATCH", f"phone_numbers/{phone_id}", {"connection_id": texml_app_id}
         )
         return mask_e164(normalized)
 
