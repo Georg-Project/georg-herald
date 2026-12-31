@@ -1177,7 +1177,7 @@ def create_ui_router(
                             telnyx_did_options=existing_numbers,
                         )
                     if choice == "buy_new" or (not choice and not existing_numbers):
-                        if await provider.has_pending_number_order():
+                        if await provider.has_pending_number_order(result.texml_application_id):
                             did_order_pending = True
                         else:
                             closest = await provider.find_closest_available_number(reference_number)

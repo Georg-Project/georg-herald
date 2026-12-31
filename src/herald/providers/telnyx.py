@@ -335,13 +335,17 @@ class ByoTelnyxProvider:
                         return phone_number
         return None
 
-    async def has_pending_number_order(self) -> bool:
-        """Return True if the Telnyx account already has a pending number order."""
+    async def has_pending_number_order(self, connection_id: str) -> bool:
+        """Return True if the Telnyx account already has a pending number order
+        targeting ``connection_id``."""
         response = await self._config_request(
-            "GET", "number_orders?filter%5Bstatus%5D=pending&page%5Bsize%5D=1"
+            "GET", "number_orders?filter%5Bstatus%5D=pending&page%5Bsize%5D=25"
         )
         rows = response.json().get("data") or []
-        return bool(isinstance(rows, list) and rows)
+        return any(
+            isinstance(row, dict) and str(row.get("connection_id") or "") == connection_id
+            for row in (rows if isinstance(rows, list) else [])
+        )
 
     async def purchase_phone_number(
         self, phone_e164: str, connection_id: str

@@ -1199,7 +1199,11 @@ def autoconfigure_transport(
                 200, json={"data": [{"phone_number": "+15125550199"}]}
             )
         if path == "/v2/number_orders" and method == "GET":
-            rows = [{"id": "order-pending-1", "status": "pending"}] if pending_orders else []
+            rows = (
+                [{"id": "order-pending-1", "status": "pending", "connection_id": texml_id}]
+                if pending_orders
+                else []
+            )
             return httpx.Response(200, json={"data": rows})
         if path == "/v2/number_orders" and method == "POST":
             if order_status is not None:
