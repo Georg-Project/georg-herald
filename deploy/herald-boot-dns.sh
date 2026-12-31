@@ -35,13 +35,19 @@ esac
 # condition matches either form of the configured hostname.
 RECORD_NAME="${HERALD_ORIGIN_HOSTNAME%.}."
 
-# `--remove` deletes the record during graceful shutdown so a released
-# ephemeral IPv4 cannot later serve a dangling origin name while the instance
-# is stopped. Ungraceful stops cannot run this cleanup; the residual window
-# is bounded by CloudFront's TLS validation of the origin certificate.
+# `--remove` parks the record during graceful shutdown: instead of deleting
+# it (which resolvers would negative-cache for the zone's SOA minimum —
+# 15 minutes by default — delaying the first wake after sleep), the record
+# is repointed at the unroutable TEST-NET-1 documentation address. The
+# released ephemeral IPv4 can then neither serve a dangling origin name nor
+# anchor an ACME HTTP-01 validation, the name still resolves so there is no
+# negative caching, and CloudFront's connection failure drives the normal
+# /_georg_wake failover. Ungraceful stops cannot run this cleanup; the
+# residual window is bounded by CloudFront's TLS validation of the origin
+# certificate.
 ACTION="UPSERT"
 if [ "${1:-}" = "--remove" ]; then
-    ACTION="DELETE"
+    PUBLIC_IPV4="192.0.2.1"
 fi
 
 CHANGE_BATCH="$(cat <<EOF
