@@ -187,11 +187,13 @@ class ByoPlivoProvider:
         return sorted(records, key=lambda record: (record.message_time, record.message_uuid))
 
     async def initiate_caller_id_verification(
-        self, phone_e164: str, channel: str = "call"
+        self, phone_e164: str, method: str = "call", extension: str | None = None
     ) -> CallerIdVerificationResult:
+        # ``extension`` is a Telnyx Verified Numbers DTMF feature with no Plivo
+        # equivalent; it is accepted for interface parity and ignored.
         response = await self._client.post(
             self._url("VerifiedCallerId/"),
-            json={"phone_number": phone_e164, "channel": channel},
+            json={"phone_number": phone_e164, "channel": method},
         )
         response.raise_for_status()
         data = response.json()

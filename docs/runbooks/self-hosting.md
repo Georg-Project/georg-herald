@@ -60,14 +60,15 @@ Herald supports two bring-your-own telephony providers: **Telnyx** (default) and
 
 ## BYO Telnyx onboarding (primary path)
 
-1. In **Settings → Telephony provider**, select **Telnyx**.
-2. In the Telnyx portal, create or copy:
-   - an **API key** (Mission Control → Auth),
-   - a **Call Control application** connection id,
-   - the account's **public key** (Ed25519 webhook signing key, base64).
-3. Enter all three in **Settings → BYO Telnyx credentials**. Keys are encrypted at rest and never displayed again.
-4. In the Telnyx Call Control application, set the webhook URL to the read-only **Call Control webhook URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/events`), and assign the application to the church's Telnyx number.
-5. Voice caller ID works the same as Plivo: use a Telnyx-owned DID or verify an external number through the OTP flow in Settings.
+1. In the Telnyx portal (Mission Control → Auth), create or copy an **API key**, plus the account's **public key** (Ed25519 webhook signing key, base64) for webhook verification.
+2. Enter both in **Settings → BYO Telnyx credentials** and save. Keys are encrypted at rest and never displayed again.
+3. Click **Auto-configure Telnyx account** in the Telnyx settings card. Herald idempotently creates (or updates) on your Telnyx account:
+   - the outbound voice profile `Georg Herald Outbound` (US-only),
+   - the Call Control application `Georg Herald Voice` with its webhook pointed at this installation — its id is saved as your connection ID automatically,
+   - the TeXML dial-in application `Georg Herald Dial-In` pointed at this installation's dial-in answer URL.
+   Optionally enter your dial-in DID to bind it to the TeXML application in the same click, or a custom wake URL (e.g. the Lambda `/telnyx/answer` wake endpoint) if dial-in calls should wake a sleeping host first. Re-clicking is safe: existing same-named applications are patched, never duplicated. If auto-configure reports an authentication error, re-check the API key; other errors point at the Telnyx portal.
+   *Manual alternative:* create the Call Control application yourself, paste the read-only **Call Control webhook URL** (`{HERALD_BASE_URL}/webhooks/telnyx/voice/events`) into it, and copy its connection id into Settings.
+4. Voice caller ID: use a Telnyx-owned DID, or verify the church office number in-app under **Settings → Voice caller ID → Verify church office number** — enter the E.164 number, pick **Call** or **SMS**, optionally enter a DTMF extension (for office phone trees), click **Send verification code**, then enter the code Telnyx delivers and click **Confirm & set as Caller ID**. On success the number is saved as the default caller ID automatically.
 6. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
 
 ### Telnyx dial-in phone recording (optional)

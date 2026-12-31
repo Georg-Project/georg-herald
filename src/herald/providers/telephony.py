@@ -63,7 +63,7 @@ class TelephonyProvider(Protocol):
     ) -> list[DndBlockedSmsRecord]: ...
 
     async def initiate_caller_id_verification(
-        self, phone_e164: str
+        self, phone_e164: str, method: str = "call", extension: str | None = None
     ) -> CallerIdVerificationResult: ...
 
     async def verify_caller_id_otp(self, verification_id: str, otp: str) -> bool: ...
@@ -136,7 +136,9 @@ class MockTelephonyProvider:
             key=lambda record: (record.message_time, record.message_uuid),
         )
 
-    async def initiate_caller_id_verification(self, phone_e164: str) -> CallerIdVerificationResult:
+    async def initiate_caller_id_verification(
+        self, phone_e164: str, method: str = "call", extension: str | None = None
+    ) -> CallerIdVerificationResult:
         return CallerIdVerificationResult(verification_id=self._next("verification"))
 
     async def verify_caller_id_otp(self, verification_id: str, otp: str) -> bool:

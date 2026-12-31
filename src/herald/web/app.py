@@ -172,11 +172,11 @@ class LazyPlivoProvider:
         return await self._provider().list_dnd_blocked_messages(since, from_number)
 
     async def initiate_caller_id_verification(
-        self, phone_e164: str, channel: str = "call"
+        self, phone_e164: str, method: str = "call", extension: str | None = None
     ) -> CallerIdVerificationResult:
         provider = cast(Any, self._provider())
         verification: CallerIdVerificationResult = (
-            await provider.initiate_caller_id_verification(phone_e164, channel)
+            await provider.initiate_caller_id_verification(phone_e164, method, extension)
         )
         return verification
 
