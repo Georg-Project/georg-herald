@@ -35,11 +35,20 @@ esac
 # condition matches either form of the configured hostname.
 RECORD_NAME="${HERALD_ORIGIN_HOSTNAME%.}."
 
+# `--remove` deletes the record during graceful shutdown so a released
+# ephemeral IPv4 cannot later serve a dangling origin name while the instance
+# is stopped. Ungraceful stops cannot run this cleanup; the residual window
+# is bounded by CloudFront's TLS validation of the origin certificate.
+ACTION="UPSERT"
+if [ "${1:-}" = "--remove" ]; then
+    ACTION="DELETE"
+fi
+
 CHANGE_BATCH="$(cat <<EOF
 {
   "Changes": [
     {
-      "Action": "UPSERT",
+      "Action": "${ACTION}",
       "ResourceRecordSet": {
         "Name": "${RECORD_NAME}",
         "Type": "A",
@@ -56,4 +65,4 @@ aws route53 change-resource-record-sets \
     --hosted-zone-id "$HERALD_ROUTE53_ZONE_ID" \
     --change-batch "$CHANGE_BATCH" >/dev/null
 
-echo "herald-boot-dns: ${RECORD_NAME} -> ${PUBLIC_IPV4} (TTL 60)"
+echo "herald-boot-dns: ${ACTION} ${RECORD_NAME} -> ${PUBLIC_IPV4} (TTL 60)"

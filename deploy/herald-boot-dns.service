@@ -8,6 +8,11 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/herald-boot-dns
+# Best-effort cleanup on graceful shutdown (the idle-watchdog poweroff path):
+# delete the origin A record so the released ephemeral IPv4 cannot serve a
+# dangling origin DNS name while the instance is stopped. Failure is ignored
+# (the record is republished on next boot regardless).
+ExecStop=-/usr/local/sbin/herald-boot-dns --remove
 RemainAfterExit=yes
 
 [Install]

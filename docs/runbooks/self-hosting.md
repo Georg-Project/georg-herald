@@ -262,6 +262,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now herald-boot-dns.service
 ```
 
+On graceful shutdown (including the idle watchdog's `systemctl poweroff`) the unit's `ExecStop` re-runs the script with `--remove` to delete the record, so a released ephemeral IPv4 is not left answering for the origin DNS name while the instance is stopped. This cleanup is best-effort: ungraceful stops cannot run it, and the residual risk is bounded by CloudFront validating the origin TLS certificate for the origin hostname. The record is republished on every boot regardless.
+
 The instance IAM role needs only the least-privilege policy in `deploy/boot-dns-iam-policy.json`: `route53:ChangeResourceRecordSets` on the single hosted zone, conditioned with `ForAllValues:StringEquals` on `route53:ChangeResourceRecordSetsNormalizedRecordNames` (the one origin record) and `route53:ChangeResourceRecordSetsRecordTypes` (`A`), plus read-only `route53:GetChange`.
 
 **Critical anti-loop wiring:** when CloudFront fronts `HERALD_BASE_URL`, the Lambda must probe the origin directly or its `/healthz` probe would hit CloudFront, receive the `/_georg_wake` failover page, and never observe readiness. Pass `HeraldOriginUrl=https://origin-herald.example.org` at deploy time (the `HERALD_ORIGIN_URL` environment variable); it falls back to `HERALD_BASE_URL` when unset, so direct Function URL deployments need nothing new. Telnyx/Plivo answer-redirects still point at `HERALD_BASE_URL` — once `/healthz` is `200`, `/telnyx/answer` returns `<Redirect method="POST">` to `{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`, which traverses CloudFront's default behavior to the now-live origin, where Herald performs its own fresh Ed25519 signature verification.
