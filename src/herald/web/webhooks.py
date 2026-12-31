@@ -475,22 +475,36 @@ def create_webhooks_router(
             if blast is None:
                 return Response(status_code=404)
 
+            if recipient.status == RecipientStatus.CANCELLED:
+                # Emergency cancellation beat the answer: never start playback
+                # on a cancelled recipient, just tear the leg down. A digit-9
+                # opt-out is still honored even though the blast was cancelled,
+                # and no in-memory state is retained for the cancelled call.
+                if event_type in ("call.answered", "conference.participant.joined"):
+                    with contextlib.suppress(Exception):
+                        await provider.hangup_call(
+                            recipient.provider_call_uuid or call_control_id
+                        )
+                elif event_type == "call.dtmf.received":
+                    digit = str(payload.get("digit") or "")
+                    if digit == "9":
+                        phone = box.decrypt(recipient.phone_e164_enc)
+                        dnc_service.add_opt_out(
+                            session, phone, DncChannel.VOICE, DncSource.DTMF
+                        )
+                        session.commit()
+                        with contextlib.suppress(Exception):
+                            await provider.hangup_call(
+                                recipient.provider_call_uuid or call_control_id
+                            )
+                return Response(status_code=200)
+
             existing_state = telnyx_states.get(recipient_id)
             if existing_state is None:
                 state = TelnyxCallState(restart_count=recipient.restart_count)
                 telnyx_states[recipient_id] = state
             else:
                 state = existing_state
-
-            if recipient.status == RecipientStatus.CANCELLED:
-                # Emergency cancellation beat the answer: never start playback
-                # on a cancelled recipient, just tear the leg down.
-                if event_type in ("call.answered", "conference.participant.joined"):
-                    with contextlib.suppress(Exception):
-                        await provider.hangup_call(
-                            recipient.provider_call_uuid or call_control_id
-                        )
-                return Response(status_code=200)
 
             mpc_name = recipient.mpc_name or client_state.get("mpc_name") or ""
             call_uuid = recipient.provider_call_uuid or call_control_id
