@@ -11,8 +11,8 @@
   <form method="post" action="/audio/upload" enctype="multipart/form-data">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>Title</label><input type="text" name="title">
-    <label>File (.mp3, .wav, .m4a, .ogg, .webm)</label>
-    <input type="file" name="file" accept=".mp3,.wav,.m4a,.ogg,.webm" required>
+    <label>Audio file (any common audio or video format, up to 20 MB)</label>
+    <input type="file" name="file" accept="audio/*,video/*" required>
     <div class="actions"><button type="submit">Upload</button></div>
   </form>
 </div>

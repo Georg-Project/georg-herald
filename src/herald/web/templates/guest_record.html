@@ -18,8 +18,8 @@
     <input type="text" name="speaker_name" value="{{ speaker_name }}" maxlength="255">
     <label>Note for the reviewer (optional)</label>
     <textarea name="note" maxlength="1000"></textarea>
-    <label>Audio file (.mp3, .wav, .m4a, .ogg, .webm)</label>
-    <input type="file" name="file" id="rec-file" accept=".mp3,.wav,.m4a,.ogg,.webm">
+    <label>Audio file (any common audio or video format, up to 20 MB)</label>
+    <input type="file" name="file" id="rec-file" accept="audio/*,video/*">
     <div class="actions"><button type="submit">Submit for review</button></div>
   </form>
 </div>

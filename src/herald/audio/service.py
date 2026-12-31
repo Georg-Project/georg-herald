@@ -13,7 +13,6 @@ from herald.config import HeraldSettings
 from herald.db.models import AudioAsset, AudioSource
 from herald.security.crypto import sign_media_token
 
-ALLOWED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".webm"}
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MB
 
 FFMPEG_ARGS = ("-ac", "1", "-ar", "16000", "-b:a", "64k", "-af", "loudnorm")
@@ -50,12 +49,11 @@ class AudioService:
         self.max_bytes = max_bytes
 
     def validate(self, filename: str, content: bytes) -> None:
-        suffix = Path(filename).suffix.lower()
-        if suffix not in ALLOWED_EXTENSIONS:
-            raise AudioValidationError(
-                f"unsupported audio extension '{suffix or '(none)'}'; "
-                f"allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
-            )
+        # Any ffmpeg-decodable container is accepted; ffmpeg detects the format
+        # from magic bytes, not the filename extension. Undecodable content is
+        # rejected at transcode/probe time instead.
+        if not filename.strip():
+            raise AudioValidationError("audio file must have a name")
         if not content:
             raise AudioValidationError("audio file is empty")
         if len(content) > self.max_bytes:
@@ -72,6 +70,8 @@ class AudioService:
                 "-print_format",
                 "json",
                 "-show_format",
+                "-protocol_whitelist",
+                "file",
                 str(path),
             ]
         )
@@ -84,11 +84,38 @@ class AudioService:
             return None
 
     def transcode(self, source: Path, dest: Path) -> None:
+        # `-protocol_whitelist file` before `-i` blocks network access and
+        # playlist/concat indirection (e.g. m3u8 fetching remote segments);
+        # `-vn -sn -dn` keeps only the audio stream.
         code, output = self._runner.run(
-            ["ffmpeg", "-y", "-i", str(source), *FFMPEG_ARGS, str(dest)]
+            [
+                "ffmpeg",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                str(source),
+                "-vn",
+                "-sn",
+                "-dn",
+                *FFMPEG_ARGS,
+                str(dest),
+            ]
         )
         if code != 0:
-            raise AudioValidationError("ffmpeg transcoding failed")
+            raise AudioValidationError(
+                "Could not decode audio from that file — upload any standard "
+                "audio or video recording."
+            )
+        if not dest.exists() or dest.stat().st_size == 0:
+            raise AudioValidationError("file does not contain decodable audio")
+
+    def check_decodable(self, dest: Path) -> float | None:
+        """Probe a transcoded file, rejecting zero-duration (undecodable) output."""
+        duration = self.probe_duration(dest)
+        if duration is not None and duration <= 0:
+            raise AudioValidationError("file does not contain decodable audio")
+        return duration
 
     def save(
         self,
@@ -118,7 +145,10 @@ class AudioService:
         try:
             staging.write_bytes(content)
             self.transcode(staging, final)
-            asset.duration_seconds = self.probe_duration(final)
+            asset.duration_seconds = self.check_decodable(final)
+        except Exception:
+            final.unlink(missing_ok=True)
+            raise
         finally:
             staging.unlink(missing_ok=True)
         asset.file_path = str(final)
