@@ -141,5 +141,5 @@ def test_login_footer_links_to_source_tarball_not_github(tmp_path: Path) -> None
     response = client.get("/login")
 
     assert response.status_code == 200
-    assert '<a href="/source.tar.gz">Source Code</a>' in response.text
+    assert '<a href="/source.tar.gz" hx-boost="false">Source Code</a>' in response.text
     assert "github.com" not in response.text.lower()

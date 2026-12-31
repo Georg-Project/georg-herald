@@ -33,7 +33,7 @@ dev = [
 ]
 
 [tool.setuptools.package-data]
-herald = ["web/templates/*.html"]
+herald = ["web/templates/*.html", "web/static/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
