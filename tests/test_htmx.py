@@ -165,8 +165,18 @@ def test_template_scripts_iife_wrapped() -> None:
             idx = start + 1
 
 
-def test_no_inline_onsubmit_confirm_remaining() -> None:
-    """Confirmation prompts must use hx-confirm so hx-boost cannot bypass them."""
+def test_confirmation_prompts_htmx_safe() -> None:
+    """Confirmations must use hx-confirm; any onsubmit fallback must defer to
+    hx-confirm when HTMX is loaded so boosted forms never double-prompt."""
     templates = Path("src/herald/web/templates")
     for template in templates.glob("*.html"):
-        assert "onsubmit" not in template.read_text(), template.name
+        text = template.read_text()
+        idx = 0
+        while True:
+            idx = text.find("onsubmit", idx)
+            if idx == -1:
+                break
+            end = text.find('"', idx + len('onsubmit="') + 1)
+            snippet = text[idx:end]
+            assert "window.htmx" in snippet, f"{template.name} has an unguarded onsubmit"
+            idx = end

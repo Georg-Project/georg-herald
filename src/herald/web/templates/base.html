@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
+<meta name="htmx-config" content='{"includeIndicatorStyles": false, "historyCacheSize": 0, "refreshOnHistoryMiss": true, "responseHandling": [{"code": "204", "swap": false}, {"code": "[23]..", "swap": true}, {"code": "[45]..", "swap": true, "error": true}]}'>
 <script src="/static/htmx.min.js" defer></script>
 <title>{% block title %}Herald{% endblock %}</title>
 <style>
@@ -81,7 +81,13 @@ main.htmx-request { opacity:.72; transition:opacity .15s ease-in-out; }
   if (window.__htmxProgressInit) return;
   window.__htmxProgressInit = true;
   function bar() { return document.getElementById('htmx-progress'); }
-  document.body.addEventListener('htmx:beforeRequest', function () { const b = bar(); if (b) b.classList.add('active'); });
+  document.body.addEventListener('htmx:beforeRequest', function () {
+    const b = bar(); if (b) b.classList.add('active');
+    if (window.__heraldActiveStream) {
+      window.__heraldActiveStream.getTracks().forEach(function (t) { t.stop(); });
+      window.__heraldActiveStream = null;
+    }
+  });
   document.body.addEventListener('htmx:afterRequest', function () { const b = bar(); if (b) { b.classList.remove('active'); b.style.width = '0'; } });
 })();
 </script>
