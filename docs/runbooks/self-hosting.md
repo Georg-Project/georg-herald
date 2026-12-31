@@ -54,6 +54,10 @@ A production-ready Caddyfile ships in `deploy/Caddyfile` (used by `docker-compos
 
 Create a tunnel, route `herald.example.org` to `http://localhost:8000`, and run `cloudflared` on the host. Use the public tunnel hostname as `HERALD_BASE_URL`. Keep the tunnel token outside the repository.
 
+## Telephony provider selection
+
+Herald supports two bring-your-own telephony providers: **Plivo** (default) and **Telnyx** ([ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md)). Choose the provider in **Settings → Telephony provider**. Credentials for both providers can be stored (encrypted) side by side; only the selected provider is used. Switching providers takes effect immediately without a restart.
+
 ## BYO Plivo onboarding
 
 ### Voice caller ID
@@ -77,6 +81,25 @@ To let administrators record blast audio by phone:
 Each session PIN is a one-time 6-digit code valid for `HERALD_DIALIN_PIN_TTL_MINUTES` (default 15, maximum 60). Recordings are limited to 300 seconds and normalized exactly like uploads.
 
 For Georg-hosted instances using the shared dial-in number, the operator instead sets `HERALD_DIALIN_ROUTER_URL` and `HERALD_DIALIN_ROUTER_SECRET` (provisioned per-deployment by the operator); the church does not need its own DID for this feature in that mode. Self-hosters never need these variables.
+
+## BYO Telnyx onboarding
+
+1. In **Settings → Telephony provider**, select **Telnyx**.
+2. In the Telnyx portal, create or copy:
+   - an **API key** (Mission Control → Auth),
+   - a **Call Control application** connection id,
+   - the account's **public key** (Ed25519 webhook signing key, base64).
+3. Enter all three in **Settings → BYO Telnyx credentials**. Keys are encrypted at rest and never displayed again.
+4. In the Telnyx Call Control application, set the webhook URL to the read-only **Call Control webhook URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/events`), and assign the application to the church's Telnyx number.
+5. Voice caller ID works the same as Plivo: use a Telnyx-owned DID or verify an external number through the OTP flow in Settings.
+6. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
+
+### Telnyx dial-in phone recording (optional)
+
+1. Rent or choose a Telnyx DID and create a **TeXML application** in the Telnyx portal.
+2. Set `HERALD_DIALIN_NUMBER` to that number.
+3. Point the TeXML application's **voice URL** at the read-only **TeXML dial-in answer URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`) with method `POST`, and assign the application to the DID.
+4. The IVR flow is identical to the Plivo flow: one-time or standing 6-digit codes, record up to 300 seconds, `1` listen, `2` re-record, `3` save with a spoken 3-digit confirmation number.
 
 #### Guest and ministry recording inbox (optional)
 
@@ -203,10 +226,11 @@ Runtime configuration is environment-based:
 | `EC2_INSTANCE_ID` | EC2 instance to inspect and start | required |
 | `HERALD_BASE_URL` | Public Herald HTTPS base URL, without a trailing slash | required |
 | `PLIVO_AUTH_TOKEN` | Optional token enabling fail-closed Plivo V3 signature verification | unset |
+| `TELNYX_PUBLIC_KEY` | Optional base64 Telnyx Ed25519 public key enabling fail-closed TeXML webhook verification (requires bundling `cryptography` into the deployment zip; skipped when unavailable) | unset |
 | `WAKE_HEALTHZ_TIMEOUT_SECONDS` | `/healthz` probe timeout | `3` |
 | `WAKE_PLIVO_WAIT_SECONDS` | Plivo hold interval between wake checks | `20` |
 
-For web access, send users to the Function URL with an optional relative `next` path, for example `?next=/drop/example`. The endpoint refuses absolute or protocol-relative redirect targets. For a BYO Plivo DID, configure the answer URL as the stack's `PlivoAnswerUrl` output (`<function-url>/plivo/answer`) with the `POST` method. While the host boots, the caller hears a short hold message and is redirected through bounded retry attempts; after repeated failures they are asked to hang up and try again later.
+For web access, send users to the Function URL with an optional relative `next` path, for example `?next=/drop/example`. The endpoint refuses absolute or protocol-relative redirect targets. For a BYO Plivo DID, configure the answer URL as the stack's `PlivoAnswerUrl` output (`<function-url>/plivo/answer`) with the `POST` method. For a BYO Telnyx TeXML application, configure the voice URL as the stack's `TelnyxAnswerUrl` output (`<function-url>/telnyx/answer`) with the `POST` method; while booting, callers hear a TeXML `<Say>` hold message with `<Pause>` retries identical in shape to the Plivo flow. While the host boots, the caller hears a short hold message and is redirected through bounded retry attempts; after repeated failures they are asked to hang up and try again later. Note the Lambda Python 3.12 runtime does not include `cryptography`: Telnyx signature verification in Lambda requires bundling that package into the deployment zip, and is skipped (documented in [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md)) when it is absent — Herald itself always verifies fail-closed.
 
 A stopped EC2 instance does not keep its public IPv4 address. An Elastic IP preserves it but costs about $3.65/month even while stopped at current AWS pricing, partially offsetting the savings. Prefer either a free Cloudflare Tunnel (`cloudflared`) started on boot or a boot-time dynamic DNS update, then set `HERALD_BASE_URL` to that stable public HTTPS name.
 

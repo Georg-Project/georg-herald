@@ -41,13 +41,13 @@
   <ol class="onboarding-steps">
     <li class="{% if onboarding.plivo_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.plivo_configured %}&#10003;{% endif %}</span>
-      <span>Enter your BYO Plivo credentials (Auth ID &amp; Auth Token)</span>
+      <span>Enter your BYO telephony credentials (Plivo Auth ID &amp; Token, or Telnyx API key &amp; connection)</span>
       {% if user.role.value == 'admin' %}<a href="/settings#plivo">Open Settings</a>{% endif %}
     </li>
     <li class="{% if onboarding.caller_id_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.caller_id_configured %}&#10003;{% endif %}</span>
       {% if sms_enabled %}
-      <span>Verify your caller ID / DID and paste the inbound SMS webhook into the Plivo console</span>
+      <span>Verify your caller ID / DID and paste the inbound SMS webhook into your telephony console</span>
       {% else %}
       <span>Verify your caller ID / DID</span>
       {% endif %}

@@ -14,6 +14,11 @@ Parameters:
     NoEcho: true
     Default: ''
     Description: Optional Plivo auth token used to verify inbound answer-webhook signatures.
+  TelnyxPublicKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Optional base64 Telnyx Ed25519 public key used to verify inbound TeXML webhook signatures. Requires bundling the cryptography package into the deployment zip; verification is skipped when unavailable.
   WakeHealthzTimeoutSeconds:
     Type: Number
     Default: 3
@@ -75,6 +80,7 @@ Resources:
           EC2_INSTANCE_ID: !Ref InstanceId
           HERALD_BASE_URL: !Ref HeraldBaseUrl
           PLIVO_AUTH_TOKEN: !Ref PlivoAuthToken
+          TELNYX_PUBLIC_KEY: !Ref TelnyxPublicKey
           WAKE_HEALTHZ_TIMEOUT_SECONDS: !Ref WakeHealthzTimeoutSeconds
           WAKE_PLIVO_WAIT_SECONDS: !Ref WakePlivoWaitSeconds
 
@@ -114,3 +120,6 @@ Outputs:
   PlivoAnswerUrl:
     Description: URL to configure as the BYO Plivo DID answer URL.
     Value: !Sub '${WakeFunctionUrl.FunctionUrl}plivo/answer'
+  TelnyxAnswerUrl:
+    Description: URL to configure as the BYO Telnyx TeXML application voice URL.
+    Value: !Sub '${WakeFunctionUrl.FunctionUrl}telnyx/answer'
