@@ -1548,3 +1548,57 @@ def test_verification_cookie_does_not_expose_phone_number(tmp_path: Path) -> Non
     assert cookie
     assert PHONE1 not in cookie
     assert PHONE1.lstrip("+") not in cookie
+
+
+@pytest.mark.asyncio
+async def test_autoconfigure_rerun_updates_stale_default_voice_url() -> None:
+    """A voice_url derived from the default Herald path follows the current
+    base URL on rerun — it is not mistaken for a custom wake URL."""
+    requests_log: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_log.append(request)
+        path, method = request.url.path, request.method
+        if path == "/v2/outbound_voice_profiles":
+            if method == "GET":
+                return httpx.Response(
+                    200, json={"data": [{"id": "ovp-1", "name": "Georg Herald Outbound"}]}
+                )
+            return httpx.Response(200, json={"data": {"id": "ovp-1"}})
+        if path == "/v2/call_control_applications" and method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": "cc-1", "application_name": "Georg Herald Voice"}]
+                },
+            )
+        if path == "/v2/texml_applications" and method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "texml-1",
+                            "friendly_name": "Georg Herald Dial-In",
+                            # Stale default from before the installation moved hosts.
+                            "voice_url": "https://old-host.example.org/webhooks/telnyx/voice/record/answer",
+                        }
+                    ]
+                },
+            )
+        if method == "PATCH":
+            return httpx.Response(200, json={"data": {"id": "x"}})
+        return httpx.Response(200, json={"data": {}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = ByoTelnyxProvider("key", "", client=client)
+    await provider.autoconfigure("https://new-host.example.org")
+    texml_patches = [
+        json.loads(r.content)
+        for r in requests_log
+        if r.method == "PATCH" and r.url.path == "/v2/texml_applications/texml-1"
+    ]
+    assert texml_patches
+    assert texml_patches[-1]["voice_url"] == (
+        "https://new-host.example.org/webhooks/telnyx/voice/record/answer"
+    )
