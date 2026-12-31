@@ -1,0 +1,73 @@
+# ADR 0006: Telnyx as a second BYO telephony provider
+
+## Status
+
+Accepted — 2026-12-30
+
+**Provenance:** `owner-approved` — Project owner (Xan), 2026-12-30. Durable source: implementation worker brief for ADR 0006, 2026-12-30.
+
+## Context
+
+Herald launched with Plivo as its only bring-your-own (BYO) telephony provider (ADR 0001). Churches evaluating Herald increasingly hold Telnyx accounts instead, and Telnyx pricing/verifiability differs enough that supporting both providers materially widens the churches Herald can serve. Telnyx has no multiparty-call primitive equivalent to Plivo's MPC, no carrier-side DND blocklist parity, and a different webhook signing scheme (Ed25519 rather than HMAC), so the integration seams must be decided deliberately rather than bolted on.
+
+## Decision
+
+Herald supports **Telnyx** as a first-class BYO telephony provider alongside Plivo. `church_settings.telephony_provider` selects the active provider per operation through the `LazyTelephonyProvider` facade, so switching providers takes effect without a restart. All existing Plivo code, webhooks, and tests remain intact; inactive-provider credentials stay encrypted but unused.
+
+**Provider default and UI visibility (owner decision — Xan, 2026-12-31):** Telnyx is the **default** provider. New installations and any installation without Plivo credentials already saved default to `"telnyx"`; the `0009` migration preserves `"plivo"` only for existing databases that already have `plivo_auth_id_enc` populated, so existing Plivo installs do not silently break. Plivo is **hidden from the Settings UI** — no provider selector option, no Plivo credential fields — because Plivo gates SMS behind an enterprise tier (~$1,000/month) and churches must not onboard onto a provider they cannot keep once they want SMS. UI submissions cannot switch a non-Plivo installation to Plivo; installations already on Plivo keep their credential management UI and may stay. The Plivo backend (provider, webhooks, tests) remains fully intact behind the `TelephonyProvider` seam for backward compatibility.
+
+### MPC emulation with Call Control conferences
+
+Telnyx Call Control has no MPC resource. Herald emulates the one-participant MPC with per-call named Telnyx conferences:
+
+1. `start_mpc_call` dials through `POST /v2/calls` with `connection_id`, `webhook_url` (the answer URL), and a base64 JSON `client_state` carrying the unique `mpc_name` (`herald-<uuid>`), mirroring the Plivo room-naming scheme so concurrent blasts to the same number never collide.
+2. On `call.answered`, the webhook creates a fresh named conference (`beep_enabled="never"`, `comfort_noise=false`) anchoring the answered leg.
+3. `conference.participant.joined` starts blast audio playback on the leg.
+
+### Voicemail/greeting restart heuristic — speaking events, NOT AMD
+
+Herald deliberately does **not** use Telnyx answering-machine detection. Instead it reuses Herald's exact existing early-speaking restart heuristic: a `conference.participant.speak.started` event within `mpc_restart_window_seconds` of the participant join triggers `playback_stop` + `playback_start` (audio restart, because a voicemail greeting speaking over the audio means the greeting started early and the message must restart so it is captured after the beep), up to `mpc_max_restarts` per call. The interrupted playback's `call.playback.ended` event is consumed by the restart-in-flight flag, exactly as the Plivo MPC engine does with `ParticipantAudioStop`.
+
+### Webhook security
+
+Telnyx signs webhooks with Ed25519: `telnyx-signature-ed25519` (base64 signature) over `f"{timestamp}|".encode() + body`, with the timestamp in `telnyx-timestamp`. Herald verifies against the church's base64 Telnyx public key (stored Fernet-encrypted in `telnyx_public_key_enc`) with a 300-second replay tolerance and **fails closed** (`403`) on missing, malformed, wrong-key, tampered, or stale signatures. Unlike Plivo's scheme, the URL is not part of the signed payload, so blast/recipient routing identifiers travel as query parameters on `/webhooks/telnyx/voice/events`.
+
+Because Telnyx posts all call events to the single `webhook_url` given at dial time, `/webhooks/telnyx/voice/events` handles both blast calls (`?blast_id=…&recipient_id=…`) and single test calls (`?mode=test&asset_id=…`).
+
+### TeXML dial-in recording IVR
+
+The dial-in recording IVR is re-implemented in TeXML (`<Gather>`, `<Say>`, `<Play>`, `<Record>`, `<Redirect>`, `<Hangup>`) at `/webhooks/telnyx/voice/record/answer`, `/verify-pin`, `/captured`, and `/menu`, wired into the exact same `DialInRecordingService` and `GuestRecordingService` as the Plivo XML flow: one-time PINs, the standing church phone code, 3-attempt lockout, and the `1` listen / `2` re-record / `3` save menu with the spoken 3-digit confirmation number. TeXML posts `CallSid` and `RecordingUrl` form keys instead of Plivo's `CallUUID`/`RecordUrl`. The Telnyx IVR is always direct-to-Herald; the Plivo shared-router mode (ADR 0004) does not apply to it.
+
+### Recording SSRF allowlist
+
+The `RecordUrl`/`RecordingUrl` download allowlist now additionally permits HTTPS URLs on `telnyx.com` and any `*.telnyx.com` subdomain, plus `s3.amazonaws.com` paths beginning `/telnyx` (Telnyx S3 recording buckets). Redirects remain forbidden and the 20 MB cap is unchanged.
+
+### SMS, DND reconciliation, caller-ID verification, 10DLC
+
+- SMS sends through `POST /v2/messages` (honoring the unchanged `HERALD_SMS_ENABLED=false` default).
+- Telnyx has no carrier-side DND blocklist equivalent to Plivo's `error_code=200` message filtering, so `list_dnd_blocked_messages` returns an empty list; STOP-keyword inbound handling remains the opt-out mechanism. This is an honest capability gap, not silent omission.
+- Caller-ID OTP verification has no clean Telnyx equivalent: Telnyx's Verify API verifies contacts through a verify profile, not external caller IDs for a church's existing number. `initiate_caller_id_verification` therefore raises an honest unsupported error and OTP verification returns `False`; Telnyx churches use a Telnyx-owned DID (stronger attestation anyway).
+- 10DLC readiness checks are best-effort: number presence plus messaging-profile linkage. Telnyx brand/campaign depth is not introspected; the check reports `messaging_profile` gaps and otherwise reports `active`.
+
+### `end_mpc` teardown
+
+`end_mpc` hangs up the single conference leg via an in-memory `mpc_name → call_control_id` map recorded at dial time, falling back to a Telnyx conference-name lookup (`GET /v2/conferences?filter[name]=`) plus per-participant leg hangups (`GET /v2/conferences/{id}/participants`) so teardown survives process restarts; Telnyx ends a conference when its last leg disconnects.
+
+### Lambda wake-up kit
+
+`POST /telnyx/answer` (or `?mode=telnyx`) serves TeXML mirroring the Plivo wake flow: `<Redirect>` to `{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer` when Herald is awake, otherwise `<Say>` + `<Pause>` + retry `<Redirect>` (attempts 1–2) and a polite hangup at attempt 3. Lambda Python 3.12's stdlib has no Ed25519 implementation, so signature verification in Lambda is **optional**: it runs only when `TELNYX_PUBLIC_KEY` is set **and** the `cryptography` package is bundled into the deployment zip; otherwise verification is skipped. This is safe because the wake endpoint carries no secrets and only redirects or pauses — Herald itself always verifies signatures fail-closed with `cryptography` available. Verified webhook security is never weaker at the Herald boundary.
+
+## Consequences
+
+- Churches can run Herald entirely on Telnyx credentials; Plivo remains the default and fully supported path.
+- Provider switching is a Settings change; no restart or migration beyond Alembic `0009_telnyx_provider` is required.
+- Inbound SMS webhooks remain Plivo-only in this iteration; Telnyx SMS delivery-status and inbound webhooks are a follow-up if churches need them (voice blasts and dial-in recording are provider-complete).
+- `end_mpc`'s fallback lookup depends on Telnyx conference listing behavior; the in-memory fast path covers the common case.
+- Switching providers mid-blast does not strand webhook-driven playback or teardown: Telnyx webhook handlers resolve the Telnyx provider directly (`LazyTelephonyProvider.for_telnyx`) rather than following the current selection, since a Telnyx event by definition concerns a Telnyx call. Residual limitation: the emergency-cancel path iterates active MPC names through the *currently selected* provider, so a provider switch with calls in flight can leave cancel unable to reach the old provider's legs until the calls end naturally; the per-recipient provider is not persisted (follow-up if needed).
+
+## Alternatives rejected
+
+- **Telnyx AMD (answering-machine detection):** rejected — it replaces rather than replicates Herald's deliberate early-speaking restart heuristic, adds per-call cost, and behaves inconsistently on short greetings.
+- **`telnyx` Python SDK:** rejected — Herald's stdlib + `httpx` + `cryptography` footprint already covers every call; a new runtime dependency adds supply-chain surface for zero capability.
+- **TeXML-only voice blasts:** rejected — TeXML `<Conference>` cannot emit per-participant speaking events, which the restart heuristic requires; Call Control conferences are the only event-capable path.
+- **Sharing one webhook implementation across providers:** rejected — the signing schemes, event shapes, and XML dialects differ enough that parallel provider-specific handlers wired into shared services are clearer and keep Plivo behavior bit-for-bit stable.

@@ -48,6 +48,10 @@ MAX_PIN_RETRIES = 3
 ALLOWED_MEDIA_HOSTS = {"media.plivo.com", "api.plivo.com"}
 ALLOWED_S3_HOST = "s3.amazonaws.com"
 ALLOWED_S3_PATH_PREFIX = "/recordings_"
+# Telnyx recording hosts (ADR 0006): first-party telnyx.com hosts plus Telnyx
+# S3 recording buckets (path-prefixed). Still no redirects, 20 MB cap.
+ALLOWED_TELNYX_SUFFIX = ".telnyx.com"
+ALLOWED_TELNYX_S3_PATH_PREFIXES = ("/telnyx",)
 
 
 class DialInError(ValueError):
@@ -179,16 +183,26 @@ def verify_router_redirect(
 
 
 def validate_recording_url(url: str) -> str:
-    """Allow only https URLs on the explicit Plivo media allowlist."""
+    """Allow only https URLs on the explicit Plivo/Telnyx media allowlist."""
     parsed = urlparse(url)
     if parsed.scheme != "https":
         raise InvalidRecordingUrlError("recording URL must use https")
     host = (parsed.hostname or "").lower()
     if host in ALLOWED_MEDIA_HOSTS:
         return url
-    if host == ALLOWED_S3_HOST and parsed.path.startswith(ALLOWED_S3_PATH_PREFIX):
+    if host == "telnyx.com" or host.endswith(ALLOWED_TELNYX_SUFFIX):
         return url
-    raise InvalidRecordingUrlError("recording URL host is not in the Plivo media allowlist")
+    if host == ALLOWED_S3_HOST and (
+        parsed.path.startswith(ALLOWED_S3_PATH_PREFIX)
+        or any(
+            parsed.path.startswith(prefix)
+            for prefix in ALLOWED_TELNYX_S3_PATH_PREFIXES
+        )
+    ):
+        return url
+    raise InvalidRecordingUrlError(
+        "recording URL host is not in the Plivo/Telnyx media allowlist"
+    )
 
 
 async def download_recording(

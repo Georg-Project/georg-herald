@@ -11,6 +11,7 @@ import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Any, cast
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -65,6 +66,39 @@ def resolve_plivo_credentials(
             return None
 
 
+def telephony_provider_name(session_factory: sessionmaker[Session]) -> str:
+    """Configured telephony provider selector (``plivo`` default, ADR 0006)."""
+    with session_factory() as session:
+        church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
+        if church is None:
+            return "telnyx"
+        name = str(church.telephony_provider or "").strip().lower()
+        if name == "plivo":
+            return "plivo"
+        return "telnyx"
+
+
+def resolve_telnyx_credentials(
+    session_factory: sessionmaker[Session], settings: HeraldSettings
+) -> tuple[str, str, str] | None:
+    """Decrypt (api_key, connection_id, public_key) from ChurchSettings."""
+    box = SecretBox(settings.secret_key)
+    with session_factory() as session:
+        church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
+        if church is None or not church.telnyx_api_key_enc or not church.telnyx_connection_id:
+            return None
+        try:
+            api_key = box.decrypt(church.telnyx_api_key_enc)
+            public_key = (
+                box.decrypt(church.telnyx_public_key_enc)
+                if church.telnyx_public_key_enc
+                else ""
+            )
+        except Exception:
+            return None
+        return api_key, str(church.telnyx_connection_id), public_key
+
+
 class LazyPlivoProvider:
     """TelephonyProvider facade resolving BYO Plivo credentials per operation.
 
@@ -82,7 +116,7 @@ class LazyPlivoProvider:
         self._cached_key: tuple[str, str] | None = None
         self._cached_provider: ByoPlivoProvider | None = None
 
-    def _provider(self) -> ByoPlivoProvider:
+    def _provider(self) -> TelephonyProvider:
         creds = resolve_plivo_credentials(self._session_factory, self._settings)
         if creds is None:
             raise TelephonyNotConfiguredError(
@@ -108,6 +142,17 @@ class LazyPlivoProvider:
     async def end_mpc(self, mpc_name: str) -> None:
         await self._provider().end_mpc(mpc_name)
 
+    async def create_conference(self, call_control_id: str, name: str) -> str:
+        # Telnyx-only provider extension; present so Telnyx voice webhooks can
+        # anchor answered legs regardless of which facade variant is wired.
+        provider = cast(Any, self._provider())
+        conference_id: str = await provider.create_conference(call_control_id, name)
+        return conference_id
+
+    async def hangup_call(self, call_uuid: str) -> None:
+        provider = cast(Any, self._provider())
+        await provider.hangup_call(call_uuid)
+
     async def send_sms(
         self,
         to_e164: str,
@@ -115,9 +160,11 @@ class LazyPlivoProvider:
         body: str,
         status_callback_url: str | None = None,
     ) -> SmsResult:
-        return await self._provider().send_sms(
+        provider = cast(Any, self._provider())
+        result: SmsResult = await provider.send_sms(
             to_e164, from_number, body, status_callback_url=status_callback_url
         )
+        return result
 
     async def list_dnd_blocked_messages(
         self, since: datetime, from_number: str | None = None
@@ -127,7 +174,11 @@ class LazyPlivoProvider:
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"
     ) -> CallerIdVerificationResult:
-        return await self._provider().initiate_caller_id_verification(phone_e164, channel)
+        provider = cast(Any, self._provider())
+        verification: CallerIdVerificationResult = (
+            await provider.initiate_caller_id_verification(phone_e164, channel)
+        )
+        return verification
 
     async def verify_caller_id_otp(self, verification_id: str, otp: str) -> bool:
         return await self._provider().verify_caller_id_otp(verification_id, otp)
@@ -149,6 +200,61 @@ class LazyPlivoProvider:
         from herald.providers.plivo import verify_webhook_signature as verify_signature
 
         return verify_signature(url, body, signature, auth_token, nonce, params)
+
+
+class LazyTelephonyProvider(LazyPlivoProvider):
+    """TelephonyProvider facade dispatching to BYO Plivo or BYO Telnyx.
+
+    The active provider is chosen per operation from
+    ``ChurchSettings.telephony_provider`` (default ``plivo``, ADR 0006), so a
+    provider switch in Settings takes effect without a restart. Webhook
+    signature verification remains scheme-specific: Plivo webhooks verify
+    through this facade's HMAC logic, while Telnyx webhooks verify Ed25519
+    separately in the webhooks router.
+    """
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        settings: HeraldSettings,
+    ) -> None:
+        super().__init__(session_factory, settings)
+        self._cached_telnyx_key: tuple[str, str, str] | None = None
+        self._cached_telnyx: object | None = None
+
+    def _provider(self) -> TelephonyProvider:
+        if telephony_provider_name(self._session_factory) == "telnyx":
+            from herald.providers.telnyx import ByoTelnyxProvider
+
+            creds = resolve_telnyx_credentials(self._session_factory, self._settings)
+            if creds is None:
+                raise TelephonyNotConfiguredError(
+                    "Telnyx credentials are not configured; save them in Church Settings first"
+                )
+            if creds != self._cached_telnyx_key:
+                self._cached_telnyx_key = creds
+                self._cached_telnyx = ByoTelnyxProvider(creds[0], creds[1], creds[2])
+            return cast(TelephonyProvider, self._cached_telnyx)
+        return super()._provider()
+
+    def for_telnyx(self) -> TelephonyProvider:
+        """Telnyx provider regardless of the currently selected provider.
+
+        Telnyx webhook callbacks concern calls that were placed through Telnyx
+        even if an administrator switched providers mid-flight, so Telnyx
+        webhook handlers must not follow the per-operation dispatch.
+        """
+        from herald.providers.telnyx import ByoTelnyxProvider
+
+        creds = resolve_telnyx_credentials(self._session_factory, self._settings)
+        if creds is None:
+            raise TelephonyNotConfiguredError(
+                "Telnyx credentials are not configured; save them in Church Settings first"
+            )
+        if creds != self._cached_telnyx_key:
+            self._cached_telnyx_key = creds
+            self._cached_telnyx = ByoTelnyxProvider(creds[0], creds[1], creds[2])
+        return cast(TelephonyProvider, self._cached_telnyx)
 
 
 def create_app(
@@ -188,7 +294,7 @@ def create_app(
     )
     oidc_state_store = StateStore()
 
-    lazy_plivo = LazyPlivoProvider(session_factory, app_settings)
+    lazy_plivo = LazyTelephonyProvider(session_factory, app_settings)
 
     def resolve_telephony() -> TelephonyProvider:
         if telephony_factory is not None:
@@ -198,6 +304,10 @@ def create_app(
     def auth_token_getter() -> str:
         creds = resolve_plivo_credentials(session_factory, app_settings)
         return creds[1] if creds else ""
+
+    def telnyx_public_key_getter() -> str:
+        creds = resolve_telnyx_credentials(session_factory, app_settings)
+        return creds[2] if creds else ""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -304,6 +414,7 @@ def create_app(
         telephony=resolve_telephony(),
         dnc_service=dnc_service,
         auth_token_getter=auth_token_getter if telephony_factory is None else None,
+        telnyx_public_key_getter=telnyx_public_key_getter,
         plivo_auth_token="test-auth-token" if telephony_factory is not None else "",
         dialin_service=dialin_service,
     )

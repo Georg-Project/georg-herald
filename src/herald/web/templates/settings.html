@@ -51,6 +51,26 @@
   <label>Callback URL (read-only)</label>
   <input type="text" value="{{ oidc_callback_url }}" readonly onclick="this.select()">
 </div>
+<input type="hidden" name="telephony_provider" value="{{ telephony_provider if telephony_provider == 'plivo' else 'telnyx' }}">
+<div class="card" id="telnyx">
+  <h2>BYO Telnyx credentials</h2>
+  {% if telephony_provider == 'plivo' %}
+  <p class="muted">This installation is currently using Plivo. Save your Telnyx credentials below, then check the box to migrate this installation to Telnyx (one-way; the Plivo UI stays hidden afterwards).</p>
+  <label><input type="checkbox" name="switch_to_telnyx" value="1"> Switch this installation to Telnyx</label>
+  {% endif %}
+  <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
+  <label>API Key {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="password" name="telnyx_api_key" placeholder="{{ '(unchanged)' if telnyx_configured else '' }}" autocomplete="new-password">
+  <label>Call Control Connection ID {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="text" name="telnyx_connection_id" value="{{ telnyx_connection_id or '' }}" autocomplete="off">
+  <label>Public Key (Ed25519 webhook signing, base64) {% if telnyx_public_key_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+  <input type="password" name="telnyx_public_key" placeholder="{{ '(unchanged)' if telnyx_public_key_configured else '' }}" autocomplete="new-password">
+  <label>Call Control webhook URL — paste this into your Telnyx Call Control application</label>
+  <input type="text" readonly value="{{ telnyx_voice_events_url }}" onclick="this.select()" aria-label="Telnyx Call Control webhook URL" class="webhook-url">
+  <label>TeXML dial-in answer URL — paste this into your Telnyx TeXML application</label>
+  <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
+</div>
+{% if telephony_provider == 'plivo' %}
 <div class="card" id="plivo">
   <h2>BYO Plivo credentials</h2>
   <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
@@ -59,6 +79,7 @@
   <label>Auth Token {% if plivo_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="plivo_auth_token" placeholder="{{ '(unchanged)' if plivo_configured else '' }}" autocomplete="new-password">
 </div>
+{% endif %}
 <div class="card">
   <h2>Voice caller ID</h2>
   <label>Default caller ID (E.164)</label>

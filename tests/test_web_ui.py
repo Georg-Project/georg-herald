@@ -111,6 +111,7 @@ def env(tmp_path: Path):
         session.add(
             ChurchSettings(
                 church_name="Test Church",
+                telephony_provider="plivo",
                 default_caller_id=box.encrypt(CALLER),
                 sms_from_number=box.encrypt(CALLER),
             )

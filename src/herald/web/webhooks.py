@@ -13,8 +13,9 @@ import hmac
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
@@ -76,6 +77,7 @@ def create_webhooks_router(
     dnc_service: DncService,
     plivo_auth_token: str = "",
     auth_token_getter: Callable[[], str] | None = None,
+    telnyx_public_key_getter: Callable[[], str] | None = None,
     dialin_service: DialInRecordingService | None = None,
 ) -> APIRouter:
     router = APIRouter()
@@ -351,6 +353,226 @@ def create_webhooks_router(
             elif classification == "opt_in":
                 dnc_service.remove_opt_out(session, from_number, DncChannel.SMS)
                 session.commit()
+        return Response(status_code=200)
+
+    # -- Telnyx Call Control voice blast events (ADR 0006) --------------------
+
+    import json as _json
+
+    from herald.providers.telnyx import parse_client_state
+    from herald.providers.telnyx import verify_webhook_signature as verify_telnyx_signature
+
+    @dataclass
+    class TelnyxCallState:
+        joined_at: float | None = None
+        restart_count: int = 0
+        restart_in_flight: bool = False
+        completed: bool = False
+
+    telnyx_states: dict[str, TelnyxCallState] = {}
+
+    def verify_telnyx(request: Request, body: bytes) -> bool:
+        public_key = telnyx_public_key_getter() if telnyx_public_key_getter else ""
+        if not public_key:
+            return False
+        signature = request.headers.get("telnyx-signature-ed25519")
+        timestamp = request.headers.get("telnyx-timestamp")
+        return verify_telnyx_signature(public_key, body, signature, timestamp)
+
+    @router.post("/webhooks/telnyx/voice/events")
+    async def telnyx_voice_events(
+        request: Request,
+        blast_id: str = "",
+        recipient_id: str = "",
+        mode: str = "",
+        asset_id: str = "",
+    ) -> Response:
+        body = await request.body()
+        if not verify_telnyx(request, body):
+            return Response(status_code=403)
+        try:
+            envelope = _json.loads(body.decode() or "{}")
+        except (ValueError, UnicodeDecodeError):
+            return Response(status_code=400)
+        data = envelope.get("data") or {}
+        if not isinstance(data, dict):
+            return Response(status_code=400)
+        event_type = str(data.get("event_type") or "")
+        payload = data.get("payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        call_control_id = str(payload.get("call_control_id") or "")
+        client_state = parse_client_state(str(payload.get("client_state") or ""))
+
+        for_telnyx = getattr(telephony, "for_telnyx", None)
+        if callable(for_telnyx):
+            try:
+                provider = cast(Any, for_telnyx())
+            except Exception:
+                return Response(status_code=403)
+        else:
+            provider = cast(Any, telephony)
+        now = time.monotonic()
+        restart_window = float(settings.mpc_restart_window_seconds)
+        max_restarts = int(settings.mpc_max_restarts)
+
+        failure_causes = {
+            "no_answer",
+            "busy",
+            "failed",
+            "rejected",
+            "cancel",
+            "user_busy",
+            "call_rejected",
+            "unallocated_number",
+        }
+
+        if mode == "test":
+            state_key = client_state.get("mpc_name") or call_control_id or asset_id
+            state = telnyx_states.setdefault(state_key, TelnyxCallState())
+            audio_url = ""
+            with session_factory() as session:
+                asset = session.get(AudioAsset, asset_id) if asset_id else None
+                if asset is not None:
+                    audio_url = build_signed_media_url(asset.id, settings)
+            if not audio_url:
+                return Response(status_code=404)
+            if event_type == "call.answered":
+                await provider.create_conference(
+                    call_control_id, client_state.get("mpc_name") or state_key
+                )
+            elif event_type == "conference.participant.joined":
+                state.joined_at = now
+                await provider.play_mpc_audio("", call_control_id, audio_url)
+            elif event_type == "conference.participant.speak.started":
+                within_window = (
+                    state.joined_at is not None
+                    and (now - state.joined_at) <= restart_window
+                )
+                if within_window and state.restart_count < max_restarts:
+                    state.restart_count += 1
+                    state.restart_in_flight = True
+                    await provider.stop_mpc_audio("", call_control_id)
+                    await provider.play_mpc_audio("", call_control_id, audio_url)
+            elif event_type == "call.playback.ended":
+                if state.restart_in_flight:
+                    state.restart_in_flight = False
+                else:
+                    await provider.hangup_call(call_control_id)
+                    telnyx_states.pop(state_key, None)
+            elif event_type == "call.hangup":
+                telnyx_states.pop(state_key, None)
+            return Response(status_code=200)
+
+        if not blast_id or not recipient_id:
+            return Response(status_code=404)
+
+        with session_factory() as session:
+            recipient = session.get(BlastRecipient, recipient_id)
+            if recipient is None or recipient.blast_id != blast_id:
+                return Response(status_code=404)
+            blast = session.get(Blast, blast_id)
+            if blast is None:
+                return Response(status_code=404)
+
+            if recipient.status == RecipientStatus.CANCELLED:
+                # Emergency cancellation beat the answer: never start playback
+                # on a cancelled recipient, just tear the leg down. A digit-9
+                # opt-out is still honored even though the blast was cancelled,
+                # and no in-memory state is retained for the cancelled call.
+                if event_type in ("call.answered", "conference.participant.joined"):
+                    with contextlib.suppress(Exception):
+                        await provider.hangup_call(
+                            recipient.provider_call_uuid or call_control_id
+                        )
+                elif event_type == "call.dtmf.received":
+                    digit = str(payload.get("digit") or "")
+                    if digit == "9":
+                        phone = box.decrypt(recipient.phone_e164_enc)
+                        dnc_service.add_opt_out(
+                            session, phone, DncChannel.VOICE, DncSource.DTMF
+                        )
+                        session.commit()
+                        with contextlib.suppress(Exception):
+                            await provider.hangup_call(
+                                recipient.provider_call_uuid or call_control_id
+                            )
+                return Response(status_code=200)
+
+            existing_state = telnyx_states.get(recipient_id)
+            if existing_state is None:
+                state = TelnyxCallState(restart_count=recipient.restart_count)
+                telnyx_states[recipient_id] = state
+            else:
+                state = existing_state
+
+            mpc_name = recipient.mpc_name or client_state.get("mpc_name") or ""
+            call_uuid = recipient.provider_call_uuid or call_control_id
+            audio_url = ""
+            if blast.audio_asset_id:
+                audio_url = build_signed_media_url(blast.audio_asset_id, settings)
+
+            if event_type == "call.answered":
+                await provider.create_conference(call_uuid, mpc_name)
+                recipient.status = RecipientStatus.ANSWERED
+            elif event_type == "conference.participant.joined":
+                state.joined_at = now
+                if audio_url:
+                    await provider.play_mpc_audio(mpc_name, call_uuid, audio_url)
+            elif event_type == "conference.participant.speak.started":
+                within_window = (
+                    state.joined_at is not None
+                    and (now - state.joined_at) <= restart_window
+                )
+                if within_window and state.restart_count < max_restarts and audio_url:
+                    state.restart_count += 1
+                    state.restart_in_flight = True
+                    await provider.stop_mpc_audio(mpc_name, call_uuid)
+                    await provider.play_mpc_audio(mpc_name, call_uuid, audio_url)
+                    recipient.restart_count = state.restart_count
+                    recipient.status = RecipientStatus.VOICEMAIL_RESTARTED
+            elif event_type == "call.dtmf.received":
+                digit = str(payload.get("digit") or "")
+                if digit == "9":
+                    phone = box.decrypt(recipient.phone_e164_enc)
+                    dnc_service.add_opt_out(
+                        session, phone, DncChannel.VOICE, DncSource.DTMF
+                    )
+                    await provider.hangup_call(call_uuid)
+            elif event_type == "call.playback.ended":
+                if state.restart_in_flight:
+                    state.restart_in_flight = False
+                elif not state.completed:
+                    state.completed = True
+                    await provider.hangup_call(call_uuid)
+                    end_reason = str(
+                        payload.get("reason")
+                        or payload.get("playback_ended_reason")
+                        or payload.get("status")
+                        or ""
+                    ).lower()
+                    if end_reason in {"failed", "file_not_found", "error", "failure"}:
+                        recipient.status = RecipientStatus.FAILED
+                        recipient.error_message = f"playback_{end_reason}"
+                    else:
+                        recipient.status = RecipientStatus.COMPLETED
+            elif event_type == "call.hangup":
+                cause = str(payload.get("hangup_cause") or "").lower()
+                if cause in failure_causes and recipient.status not in (
+                    RecipientStatus.COMPLETED,
+                    RecipientStatus.VOICEMAIL_RESTARTED,
+                ):
+                    recipient.status = RecipientStatus.FAILED
+                    recipient.error_message = cause
+                elif recipient.status not in (
+                    RecipientStatus.VOICEMAIL_RESTARTED,
+                    RecipientStatus.FAILED,
+                ):
+                    recipient.status = RecipientStatus.COMPLETED
+                state.completed = True
+                telnyx_states.pop(recipient_id, None)
+            recipient.restart_count = state.restart_count
+            session.commit()
         return Response(status_code=200)
 
     # -- dial-in phone recording IVR (DEC-005 v3 / ADR 0004) -----------------
@@ -820,5 +1042,274 @@ def create_webhooks_router(
             speak(root, "We did not receive your selection. Goodbye.")
             ET.SubElement(root, "Hangup")
             return xml_response(root)
+
+
+        # -- Telnyx TeXML dial-in recording IVR (ADR 0006) -------------------
+        # Mirrors the standalone Plivo XML flow above against the same
+        # DialInRecordingService/GuestRecordingService, rendered in TeXML
+        # (<Gather>/<Say>/<Play>/<Record>) with CallSid/RecordingUrl form keys.
+        # Telnyx IVR is always direct-to-Herald: the shared Plivo router mode
+        # does not apply to it.
+
+        def texml_root() -> ET.Element:
+            return ET.Element("Response")
+
+        def say(parent: ET.Element, text: str) -> None:
+            el = ET.SubElement(parent, "Say")
+            el.text = text
+
+        def texml_hangup(text: str) -> Response:
+            root = texml_root()
+            say(root, text)
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        def texml_pin_prompt(action: str, prompt: str) -> Response:
+            root = texml_root()
+            gather = ET.SubElement(
+                root,
+                "Gather",
+                {
+                    "action": action,
+                    "method": "POST",
+                    "numDigits": "6",
+                    "timeout": "15",
+                },
+            )
+            say(gather, prompt)
+            say(root, "We did not receive your code. Goodbye.")
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        def texml_record(action: str) -> Response:
+            root = texml_root()
+            say(root, "Record your message after the beep. Press pound when finished.")
+            ET.SubElement(
+                root,
+                "Record",
+                {
+                    "action": action,
+                    "method": "POST",
+                    "maxLength": "300",
+                    "finishOnKey": "#",
+                    "playBeep": "true",
+                },
+            )
+            return xml_response(root)
+
+        def texml_menu_prompt(menu_url: str, preview_url: str, invalid: bool = False) -> Response:
+            root = texml_root()
+            gather = ET.SubElement(
+                root,
+                "Gather",
+                {
+                    "action": menu_url,
+                    "method": "POST",
+                    "numDigits": "1",
+                    "timeout": "20",
+                },
+            )
+            play = ET.SubElement(gather, "Play")
+            play.text = preview_url
+            if invalid:
+                say(
+                    gather,
+                    (
+                        "Invalid selection. Press 1 to listen again. "
+                        "Press 2 to re-record. Press 3 to save."
+                    ),
+                )
+            else:
+                say(
+                    gather,
+                    "Press 1 to listen again. Press 2 to re-record. Press 3 to save.",
+                )
+            say(root, "We did not receive your selection. Goodbye.")
+            ET.SubElement(root, "Hangup")
+            return xml_response(root)
+
+        telnyx_pin_prompt_url = (
+            f"{settings.base_url}/webhooks/telnyx/voice/record/verify-pin"
+        )
+
+        def verify_texml_request(request: Request, body: bytes) -> bool:
+            return verify_telnyx(request, body)
+
+        @router.post("/webhooks/telnyx/voice/record/answer")
+        async def telnyx_dialin_answer(request: Request) -> Response:
+            body = await request.body()
+            if not verify_texml_request(request, body):
+                return Response(status_code=403)
+            return texml_pin_prompt(
+                telnyx_pin_prompt_url,
+                "Welcome. Please enter your six digit recording code.",
+            )
+
+        @router.post("/webhooks/telnyx/voice/record/verify-pin")
+        async def telnyx_dialin_verify_pin(request: Request) -> Response:
+            body, params = await parse_form(request)
+            if not verify_texml_request(request, body):
+                return Response(status_code=403)
+            digits = str(params.get("Digits") or "")
+            call_uuid = str(params.get("CallSid") or params.get("CallUUID") or "")
+            if not call_uuid:
+                return Response(status_code=403)
+            attempts = pin_failures.get(call_uuid, 0)
+            if attempts >= 3:
+                return texml_hangup("Too many invalid attempts. Goodbye.")
+            pin_hash = hash_dialin_pin(digits, settings.secret_key)
+            with session_factory() as session:
+                row = dialin.find_by_pin_hash(session, pin_hash)
+                standing_match = False
+                if row is None:
+                    church = session.execute(
+                        select(ChurchSettings).limit(1)
+                    ).scalars().first()
+                    standing_match = bool(
+                        church is not None
+                        and church.standing_phone_enabled
+                        and church.standing_phone_code_hash
+                        and hmac.compare_digest(
+                            church.standing_phone_code_hash,
+                            hash_standing_pin(digits, settings.secret_key),
+                        )
+                    )
+                    if standing_match:
+                        if not capacity_available(session):
+                            return texml_hangup(
+                                "The recording inbox is currently full. Please try again later."
+                            )
+                        try:
+                            row = dialin.spawn_inbox_session(session)
+                            dialin.bind_inbox_call(row, call_uuid)
+                        except (GuestSubmissionError, InvalidTokenError):
+                            return texml_hangup(
+                                "The recording inbox is currently full. Please try again later."
+                            )
+                        session.commit()
+                        pin_failures.pop(call_uuid, None)
+                        return texml_record(
+                            action_url(
+                                "/webhooks/telnyx/voice/record/captured",
+                                step_params(row),
+                            )
+                        )
+                if row is not None and not inbox_request_still_active(session, row):
+                    return texml_hangup(
+                        "This recording invitation is no longer active. Goodbye."
+                    )
+                if (
+                    row is not None
+                    and not standing_match
+                    and dialin.verify_standalone_pin(row, digits, call_uuid)
+                ):
+                    session.commit()
+                    pin_failures.pop(call_uuid, None)
+                    return texml_record(
+                        action_url(
+                            "/webhooks/telnyx/voice/record/captured",
+                            step_params(row),
+                        )
+                    )
+                pin_failures[call_uuid] = attempts + 1
+                if pin_failures[call_uuid] >= 3:
+                    return texml_hangup("Too many invalid attempts. Goodbye.")
+            return texml_pin_prompt(
+                telnyx_pin_prompt_url,
+                "Invalid or expired code. Please try again.",
+            )
+
+        @router.post("/webhooks/telnyx/voice/record/captured")
+        async def telnyx_dialin_captured(
+            request: Request, session_id: str = "", step_token: str = ""
+        ) -> Response:
+            body, params = await parse_form(request)
+            if not verify_texml_request(request, body):
+                return Response(status_code=403)
+            call_uuid = str(params.get("CallSid") or params.get("CallUUID") or "")
+            record_url = str(
+                params.get("RecordingUrl") or params.get("RecordUrl") or ""
+            )
+            if not session_id or not step_token or not call_uuid:
+                return Response(status_code=403)
+            with session_factory() as session:
+                row = load_session(session, session_id)
+                if not validate_step(row, session_id, step_token, call_uuid):
+                    return Response(status_code=403)
+                assert row is not None
+                try:
+                    await dialin.capture_recording(session, row, session_id, call_uuid, record_url)
+                except InvalidRecordingUrlError:
+                    return Response(status_code=403)
+                except (DialInError, InvalidTokenError):
+                    return Response(status_code=422)
+                session.commit()
+                preview_url = dialin.pending_preview_url(row.id)
+                menu_url = action_url(
+                    "/webhooks/telnyx/voice/record/menu", step_params(row)
+                )
+            return texml_menu_prompt(menu_url, preview_url)
+
+        @router.post("/webhooks/telnyx/voice/record/menu")
+        async def telnyx_dialin_menu(
+            request: Request, session_id: str = "", step_token: str = ""
+        ) -> Response:
+            body, params = await parse_form(request)
+            if not verify_texml_request(request, body):
+                return Response(status_code=403)
+            call_uuid = str(params.get("CallSid") or params.get("CallUUID") or "")
+            digit = str(params.get("Digits") or "")
+            if not session_id or not step_token or not call_uuid:
+                return Response(status_code=403)
+            with session_factory() as session:
+                row = load_session(session, session_id)
+                if not validate_step(row, session_id, step_token, call_uuid):
+                    return Response(status_code=403)
+                assert row is not None
+                menu_url = action_url(
+                    "/webhooks/telnyx/voice/record/menu", step_params(row)
+                )
+                captured_url = action_url(
+                    "/webhooks/telnyx/voice/record/captured", step_params(row)
+                )
+                preview_url = dialin.pending_preview_url(row.id)
+                if digit == "1":
+                    session.commit()
+                    return texml_menu_prompt(menu_url, preview_url)
+                if digit == "2":
+                    dialin.discard_preview(row, session_id)
+                    session.commit()
+                    return texml_record(captured_url)
+                if digit == "3":
+                    if row.is_inbox_submission:
+                        try:
+                            reference_code = await dialin.save_inbox_recording(
+                                session, row, session_id, call_uuid
+                            )
+                        except GuestRequestInactiveError:
+                            return texml_hangup(
+                                "This recording invitation is no longer active. Goodbye."
+                            )
+                        except GuestSubmissionError:
+                            return texml_hangup(
+                                "The recording inbox is currently full. Please try again later."
+                            )
+                        except DialInError:
+                            return Response(status_code=422)
+                        session.commit()
+                        spoken = ", ".join(reference_code)
+                        return texml_hangup(
+                            "Your recording has been submitted for review. "
+                            f"Your confirmation number is {spoken}. Thank you. Goodbye."
+                        )
+                    try:
+                        await dialin.save_recording(session, row, session_id, call_uuid)
+                    except DialInError:
+                        return Response(status_code=422)
+                    session.commit()
+                    return texml_hangup(
+                        "Your recording has been saved. Thank you. Goodbye."
+                    )
+            return texml_menu_prompt(menu_url, preview_url, invalid=True)
 
     return router

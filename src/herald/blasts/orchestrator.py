@@ -22,6 +22,7 @@ from herald.db.models import (
     BlastChannel,
     BlastRecipient,
     BlastStatus,
+    ChurchSettings,
     RecipientStatus,
 )
 from herald.dnc.service import DncService
@@ -68,6 +69,26 @@ class BlastConfirmationPreview:
     max_spend_usd: float | None
     ten_dlc_warning: str | None
     confirmation_token: str
+
+
+def voice_webhook_path(session: Session, suffix: str) -> str:
+    """Provider-specific voice webhook path for outbound calls (ADR 0006).
+
+    Telnyx Call Control posts events for a call to the ``webhook_url`` given at
+    dial time, so blast/test routing identifiers travel as query parameters.
+    """
+    church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
+    provider = str(getattr(church, "telephony_provider", "") or "").strip().lower()
+    if provider != "plivo":
+        if suffix.startswith("test/"):
+            asset_id = suffix.removeprefix("test/")
+            return f"/webhooks/telnyx/voice/events?mode=test&asset_id={asset_id}"
+        blast_id, _, recipient_id = suffix.partition("/")
+        return (
+            f"/webhooks/telnyx/voice/events?blast_id={blast_id}"
+            f"&recipient_id={recipient_id}"
+        )
+    return f"/webhooks/plivo/mpc/{suffix}"
 
 
 def mask_caller_id(caller_id: str) -> str:
@@ -361,8 +382,8 @@ class BlastOrchestrator:
             try:
                 if blast.channel == BlastChannel.VOICE:
                     answer_url = (
-                        f"{self._settings.base_url}/webhooks/plivo/mpc/"
-                        f"{blast.id}/{recipient.id}"
+                        f"{self._settings.base_url}"
+                        f"{voice_webhook_path(session, f'{blast.id}/{recipient.id}')}"
                     )
                     result = await telephony.start_mpc_call(phone, caller_id, answer_url)
                     session.refresh(recipient)
@@ -435,8 +456,8 @@ class BlastOrchestrator:
             raise ValueError("destination is not valid E.164-normalizable input")
         if channel == BlastChannel.VOICE:
             answer_url = (
-                f"{self._settings.base_url}/webhooks/plivo/mpc/test/"
-                f"{audio_asset_id or 'none'}"
+                f"{self._settings.base_url}"
+                f"{voice_webhook_path(session, 'test/' + (audio_asset_id or 'none'))}"
             )
             result = await telephony.start_mpc_call(normalized, caller_id, answer_url)
             return result.call_uuid

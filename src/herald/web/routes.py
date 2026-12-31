@@ -524,7 +524,10 @@ def create_ui_router(
                     "voice_ready": False,
                     "sms_10dlc_status": "unconfigured",
                 }
-            plivo_configured = bool(church.plivo_auth_id_enc and church.plivo_auth_token_enc)
+            plivo_configured = bool(
+                (church.plivo_auth_id_enc and church.plivo_auth_token_enc)
+                or (church.telnyx_api_key_enc and church.telnyx_connection_id)
+            )
             caller_id_configured = church.default_caller_id is not None
             return {
                 "dismissed": bool(church.onboarding_dismissed),
@@ -633,6 +636,24 @@ def create_ui_router(
             data: dict[str, object] = {
                 "church": church,
                 "plivo_configured": bool(church and church.plivo_auth_id_enc),
+                "telephony_provider": (
+                    str(church.telephony_provider or "telnyx") if church else "telnyx"
+                ),
+                "telnyx_configured": bool(
+                    church and church.telnyx_api_key_enc and church.telnyx_connection_id
+                ),
+                "telnyx_connection_id": (
+                    str(church.telnyx_connection_id or "") if church else ""
+                ),
+                "telnyx_public_key_configured": bool(
+                    church and church.telnyx_public_key_enc
+                ),
+                "telnyx_voice_events_url": (
+                    f"{settings.base_url}/webhooks/telnyx/voice/events"
+                ),
+                "telnyx_dialin_answer_url": (
+                    f"{settings.base_url}/webhooks/telnyx/voice/record/answer"
+                ),
                 "caller_id_masked": None,
                 "sms_from_masked": None,
                 "attestation": church.caller_id_attestation.value if church else "unknown",
@@ -665,6 +686,11 @@ def create_ui_router(
         max_spend_usd_per_blast: Annotated[float, Form()] = 25.0,
         plivo_auth_id: Annotated[str, Form()] = "",
         plivo_auth_token: Annotated[str, Form()] = "",
+        telephony_provider: Annotated[str, Form()] = "",
+        switch_to_telnyx: Annotated[str, Form()] = "",
+        telnyx_api_key: Annotated[str, Form()] = "",
+        telnyx_connection_id: Annotated[str, Form()] = "",
+        telnyx_public_key: Annotated[str, Form()] = "",
         default_caller_id: Annotated[str, Form()] = "",
         sms_from_number: Annotated[str, Form()] = "",
         verify_number: Annotated[str, Form()] = "",
@@ -793,6 +819,18 @@ def create_ui_router(
                 or max_spend_usd_per_blast != church.max_spend_usd_per_blast
                 or plivo_auth_id.strip()
                 or plivo_auth_token.strip()
+                or telnyx_api_key.strip()
+                or telnyx_public_key.strip()
+                or switch_to_telnyx.strip()
+                or (
+                    telephony_provider.strip()
+                    and telephony_provider.strip().lower()
+                    != (church.telephony_provider or "telnyx")
+                )
+                or (
+                    telnyx_connection_id.strip()
+                    and telnyx_connection_id.strip() != (church.telnyx_connection_id or "")
+                )
                 or default_caller_id.strip()
                 or sms_from_number.strip()
                 or verify_number.strip()
@@ -810,6 +848,34 @@ def create_ui_router(
                 church.plivo_auth_id_enc = box.encrypt(plivo_auth_id.strip())
             if plivo_auth_token.strip():
                 church.plivo_auth_token_enc = box.encrypt(plivo_auth_token.strip())
+            provider_choice = telephony_provider.strip().lower()
+            if switch_to_telnyx.strip() and church.telephony_provider == "plivo":
+                # Migration is only safe once Telnyx credentials are in place
+                # (already saved or in this submission) and no blast is in
+                # flight — in-flight Plivo calls would otherwise be stranded.
+                telnyx_ready = bool(church.telnyx_api_key_enc or telnyx_api_key.strip()) and bool(
+                    (church.telnyx_connection_id or "").strip() or telnyx_connection_id.strip()
+                )
+                blasts_in_flight = int(
+                    session.execute(
+                        select(func.count())
+                        .select_from(Blast)
+                        .where(Blast.status.in_([BlastStatus.CONFIRMED, BlastStatus.RUNNING]))
+                    ).scalar_one()
+                )
+                provider_choice = "telnyx" if telnyx_ready and not blasts_in_flight else "plivo"
+            if provider_choice == "telnyx":
+                church.telephony_provider = "telnyx"
+            elif provider_choice == "plivo" and church.telephony_provider == "plivo":
+                # Plivo is hidden from the UI (owner decision 2026-12-31, ADR
+                # 0006): only installations already on Plivo may stay on it.
+                church.telephony_provider = "plivo"
+            if telnyx_api_key.strip():
+                church.telnyx_api_key_enc = box.encrypt(telnyx_api_key.strip())
+            if telnyx_connection_id.strip():
+                church.telnyx_connection_id = telnyx_connection_id.strip()
+            if telnyx_public_key.strip():
+                church.telnyx_public_key_enc = box.encrypt(telnyx_public_key.strip())
             caller = normalize_phone(default_caller_id) if default_caller_id.strip() else None
             if caller:
                 church.default_caller_id = box.encrypt(caller)

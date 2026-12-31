@@ -537,3 +537,118 @@ def test_manual_policy_wildcard_start_drift_is_caught() -> None:
     errors = validate_iam_policy(policy)
 
     assert any("wildcard" in error for error in errors)
+
+
+# -- Telnyx TeXML wake endpoint ----------------------------------------------
+
+
+def telnyx_event(
+    path: str = "/telnyx/answer",
+    query: str = "",
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+):
+    return event(method="POST", path=path, query=query, body=body, headers=headers)
+
+
+def test_telnyx_awake_redirects_to_herald(wake, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lambda_wake, "_probe_healthz", lambda: True)
+    response = lambda_wake.lambda_handler(telnyx_event(), None)
+    assert response["statusCode"] == 200
+    root = ET.fromstring(response["body"])
+    redirect = root.find("Redirect")
+    assert redirect is not None
+    assert redirect.text == (
+        "https://herald.example.test/webhooks/telnyx/voice/record/answer"
+    )
+    assert redirect.get("method") == "POST"
+
+
+def test_telnyx_booting_pauses_and_retries(wake) -> None:
+    response = lambda_wake.lambda_handler(telnyx_event(), None)
+    assert response["statusCode"] == 200
+    root = ET.fromstring(response["body"])
+    say = root.find("Say")
+    assert say is not None and "Waking up" in (say.text or "")
+    pause = root.find("Pause")
+    assert pause is not None and pause.get("length")
+    redirect = root.find("Redirect")
+    assert redirect is not None and "attempt=2" in (redirect.text or "")
+    assert wake._ec2_client.start_calls  # instance start was requested
+
+
+def test_telnyx_attempt_3_gives_up(wake) -> None:
+    response = lambda_wake.lambda_handler(telnyx_event(query="attempt=3"), None)
+    root = ET.fromstring(response["body"])
+    say = root.find("Say")
+    assert say is not None and "longer than expected" in (say.text or "")
+    assert root.find("Hangup") is not None
+    assert root.find("Redirect") is None
+
+
+def test_telnyx_mode_query_param(wake) -> None:
+    response = lambda_wake.lambda_handler(
+        telnyx_event(path="/", query="mode=telnyx"), None
+    )
+    root = ET.fromstring(response["body"])
+    redirect = root.find("Redirect")
+    assert redirect is not None
+    assert "mode=telnyx" in (redirect.text or "")
+
+
+def test_telnyx_signature_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("cryptography")
+    import time as _time
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    private = Ed25519PrivateKey.generate()
+    public_b64 = base64.b64encode(
+        private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    ).decode()
+    monkeypatch.setenv("HERALD_BASE_URL", "https://herald.example.test")
+    monkeypatch.setenv("EC2_INSTANCE_ID", "i-0123456789abcdef0")
+    monkeypatch.setenv("TELNYX_PUBLIC_KEY", public_b64)
+    monkeypatch.setattr(lambda_wake, "_ec2_client", FakeEC2())
+    monkeypatch.setattr(lambda_wake, "_probe_healthz", lambda: True)
+
+    body = b"CallSid=ca-1"
+    ts = str(int(_time.time()))
+    signature = base64.b64encode(private.sign(f"{ts}|".encode() + body)).decode()
+    good = telnyx_event(
+        body=body,
+        headers={"telnyx-signature-ed25519": signature, "telnyx-timestamp": ts},
+    )
+    good["body"] = body.decode()
+    response = lambda_wake.lambda_handler(good, None)
+    assert response["statusCode"] == 200
+
+    missing = telnyx_event(body=body)
+    missing["body"] = body.decode()
+    assert lambda_wake.lambda_handler(missing, None)["statusCode"] == 403
+
+    wrong_key = Ed25519PrivateKey.generate()
+    bad_sig = base64.b64encode(wrong_key.sign(f"{ts}|".encode() + body)).decode()
+    bad = telnyx_event(
+        body=body,
+        headers={"telnyx-signature-ed25519": bad_sig, "telnyx-timestamp": ts},
+    )
+    bad["body"] = body.decode()
+    assert lambda_wake.lambda_handler(bad, None)["statusCode"] == 403
+
+    stale_ts = str(int(_time.time()) - 400)
+    stale_sig = base64.b64encode(private.sign(f"{stale_ts}|".encode() + body)).decode()
+    stale = telnyx_event(
+        body=body,
+        headers={"telnyx-signature-ed25519": stale_sig, "telnyx-timestamp": stale_ts},
+    )
+    stale["body"] = body.decode()
+    assert lambda_wake.lambda_handler(stale, None)["statusCode"] == 403
+
+
+def test_telnyx_template_output() -> None:
+    template = TEMPLATE_PATH.read_text()
+    assert "TelnyxAnswerUrl" in template
+    assert "telnyx/answer" in template
+    assert "TelnyxPublicKey" in template

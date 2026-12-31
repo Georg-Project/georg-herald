@@ -21,9 +21,19 @@ try:  # boto3 is pre-installed in the AWS Lambda Python runtime.
 except ImportError:  # pragma: no cover - exercised only outside AWS
     boto3 = None
 
+# Lambda Python 3.12 stdlib has no Ed25519 implementation. When the optional
+# ``cryptography`` package is not bundled into the deployment zip, Telnyx
+# signature verification is skipped entirely (documented in ADR 0006); the
+# wake endpoint itself carries no secrets and only redirects or pauses.
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+except ImportError:  # pragma: no cover - depends on deployment packaging
+    Ed25519PublicKey = None
+
 DEFAULT_HEALTHZ_TIMEOUT_SECONDS = 3
 DEFAULT_PLIVO_WAIT_SECONDS = 20
 HERALD_ANSWER_PATH = "/webhooks/plivo/voice/record/answer"
+HERALD_TELNYX_ANSWER_PATH = "/webhooks/telnyx/voice/record/answer"
 
 Response = dict[str, Any]
 Event = dict[str, Any]
@@ -331,13 +341,15 @@ def _verify_plivo_signature(event: Event, body: bytes) -> bool:
     )
 
 
-def _plivo_self_url(event: Event, attempt: int, include_mode: bool = False) -> str:
+def _plivo_self_url(
+    event: Event, attempt: int, include_mode: bool = False, mode: str = "plivo"
+) -> str:
     headers = {str(k).lower(): str(v) for k, v in (event.get("headers") or {}).items()}
     host = headers.get("host", "")
     proto = headers.get("x-forwarded-proto", "https")
     query = f"attempt={attempt}"
     if include_mode:
-        query = f"mode=plivo&{query}"
+        query = f"mode={mode}&{query}"
     return f"{proto}://{host}{_path(event)}?{query}"
 
 
@@ -398,6 +410,84 @@ def _web_response(event: Event, query: dict[str, list[str]]) -> Response:
     return _waking_page(next_path)
 
 
+TELNYX_SIGNATURE_TOLERANCE_SECONDS = 300
+
+
+def _verify_telnyx_signature(event: Event, body: bytes) -> bool:
+    """Optional Telnyx Ed25519 webhook verification.
+
+    Returns True (verification skipped) when TELNYX_PUBLIC_KEY is unset or the
+    optional ``cryptography`` package is not bundled; fails closed otherwise.
+    """
+    public_key_b64 = os.environ.get("TELNYX_PUBLIC_KEY", "")
+    if not public_key_b64 or Ed25519PublicKey is None:
+        return True
+    headers = {str(k).lower(): str(v) for k, v in (event.get("headers") or {}).items()}
+    signature = headers.get("telnyx-signature-ed25519")
+    timestamp = headers.get("telnyx-timestamp")
+    if not signature or not timestamp:
+        return False
+    try:
+        ts = int(timestamp.strip())
+    except ValueError:
+        return False
+    import time as _time
+
+    if abs(_time.time() - ts) > TELNYX_SIGNATURE_TOLERANCE_SECONDS:
+        return False
+    try:
+        signature_bytes = base64.b64decode(signature, validate=True)
+        key_bytes = base64.b64decode(public_key_b64, validate=True)
+        public_key = Ed25519PublicKey.from_public_bytes(key_bytes)
+        public_key.verify(signature_bytes, f"{timestamp}|".encode() + body)
+    except Exception:
+        return False
+    return True
+
+
+def _telnyx_response(event: Event, query: dict[str, list[str]]) -> Response:
+    if not _verify_telnyx_signature(event, _body(event)):
+        return _response(403, "Forbidden")
+    ready, state = _instance_status()
+    base_url = _herald_base_url()
+    root = ET.Element("Response")
+    if ready:
+        redirect = ET.SubElement(root, "Redirect", method="POST")
+        redirect.text = f"{base_url}{HERALD_TELNYX_ANSWER_PATH}"
+        return _xml_response(root)
+
+    if state == "stopped":
+        _start_instance()
+
+    try:
+        attempt = int(_first_query_value(query, "attempt", "1"))
+    except ValueError:
+        attempt = 1
+    attempt = max(1, attempt)
+    wait_seconds = str(_env_int("WAKE_PLIVO_WAIT_SECONDS", DEFAULT_PLIVO_WAIT_SECONDS))
+
+    if attempt < 3:
+        if attempt == 1:
+            say = ET.SubElement(root, "Say")
+            say.text = "Waking up your church's recording system. Please hold."
+        ET.SubElement(root, "Pause", length=wait_seconds)
+        redirect = ET.SubElement(root, "Redirect", method="POST")
+        redirect.text = _plivo_self_url(
+            event,
+            attempt + 1,
+            include_mode=_first_query_value(query, "mode") == "telnyx",
+            mode="telnyx",
+        )
+    else:
+        say = ET.SubElement(root, "Say")
+        say.text = (
+            "The recording system is taking longer than expected to start. "
+            "Please hang up and try again in one minute."
+        )
+        ET.SubElement(root, "Hangup")
+    return _xml_response(root)
+
+
 def lambda_handler(event: Event, context: Any) -> Response:  # noqa: ARG001
     query = _query(event)
     is_plivo = _method(event) == "POST" and (
@@ -405,6 +495,11 @@ def lambda_handler(event: Event, context: Any) -> Response:  # noqa: ARG001
     )
     if is_plivo:
         return _plivo_response(event, query)
+    is_telnyx = _method(event) == "POST" and (
+        _path(event) == "/telnyx/answer" or _first_query_value(query, "mode") == "telnyx"
+    )
+    if is_telnyx:
+        return _telnyx_response(event, query)
     return _web_response(event, query)
 
 
