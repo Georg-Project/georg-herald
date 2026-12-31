@@ -316,15 +316,6 @@ def _verify_plivo_signature(event: Event, body: bytes) -> bool:
     if nonce is not None:
         canonical_base = _canonical_plivo_v3_base(url, params) + f".{nonce}"
         expected.append(_sign_plivo_base(canonical_base, token))
-
-        # Herald deployments originally used this legacy concatenation. Accept it
-        # for compatibility while also accepting Plivo's documented V3 separators.
-        legacy_base = url
-        legacy_params = {key: values[-1] for key, values in params.items() if values}
-        for key in sorted(legacy_params):
-            legacy_base += f"{key}{legacy_params[key]}"
-        legacy_base += nonce
-        expected.append(_sign_plivo_base(legacy_base, token))
     else:
         legacy_base = url
         legacy_params = {key: values[-1] for key, values in params.items() if values}

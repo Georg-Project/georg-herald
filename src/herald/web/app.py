@@ -145,22 +145,10 @@ class LazyPlivoProvider:
         params: dict[str, str] | None = None,
     ) -> bool:
         # Signature verification is credential-independent HMAC logic; delegate
-        # to an ephemeral instance-free implementation matching ByoPlivoProvider.
-        import base64
-        import hashlib
-        import hmac as hmac_mod
+        # to the instance-free implementation shared with ByoPlivoProvider.
+        from herald.providers.plivo import verify_webhook_signature as verify_signature
 
-        if not signature:
-            return False
-        base = url
-        if params:
-            for key in sorted(params):
-                base += f"{key}{params[key]}"
-        if nonce is not None:
-            base += nonce
-        digest = hmac_mod.new(auth_token.encode(), base.encode(), hashlib.sha256).digest()
-        expected = base64.b64encode(digest).decode()
-        return hmac_mod.compare_digest(expected, signature)
+        return verify_signature(url, body, signature, auth_token, nonce, params)
 
 
 def create_app(

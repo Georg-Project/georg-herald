@@ -179,30 +179,136 @@ async def test_10dlc_readiness_number_not_found() -> None:
     assert readiness.status == "number_not_found"
 
 
-def _v3_signature(url: str, nonce: str, token: str) -> str:
-    digest = hmac.new(token.encode(), (url + nonce).encode(), hashlib.sha256).digest()
+def _sign_base(base: str, token: str = AUTH_TOKEN) -> str:
+    """Sign an already-canonicalized base string; tests hardcode the base."""
+    digest = hmac.new(token.encode(), base.encode(), hashlib.sha256).digest()
     return base64.b64encode(digest).decode()
 
 
-def test_verify_webhook_signature_v3_valid() -> None:
+def test_verify_webhook_signature_v3_no_params() -> None:
+    """POST with no params signs ``{url}.{nonce}`` per Plivo's V3 spec."""
     provider = make_provider(lambda r: httpx.Response(200))
     url = "https://example.test/webhook"
     nonce = "nonce-abc"
-    sig = _v3_signature(url, nonce, AUTH_TOKEN)
+    sig = _sign_base(f"{url}.{nonce}")
     assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce)
 
 
-def test_verify_webhook_signature_v3_invalid() -> None:
+def test_verify_webhook_signature_v3_post_params_only() -> None:
+    """POST with form params and no query signs ``{url}?{sorted_kv}.{nonce}``."""
     provider = make_provider(lambda r: httpx.Response(200))
     url = "https://example.test/webhook"
     nonce = "nonce-abc"
+    params = {"To": SYNTHETIC_PHONE, "From": SYNTHETIC_CALLER_ID}
+    base = f"{url}?From{SYNTHETIC_CALLER_ID}To{SYNTHETIC_PHONE}.{nonce}"
+    sig = _sign_base(base)
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce, params=params)
+
+
+def test_verify_webhook_signature_v3_query_and_post_params() -> None:
+    """Query and POST params sign ``{url}?{sorted_query}.{sorted_kv}.{nonce}``."""
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook?zeta=last&alpha=first"
+    nonce = "nonce-abc"
+    params = {"Key": "value"}
+    base = f"{url.split('?')[0]}?alpha=first&zeta=last.Keyvalue.{nonce}"
+    sig = _sign_base(base)
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce, params=params)
+
+
+def test_verify_webhook_signature_v3_query_only() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook?b=2&a=1"
+    nonce = "nonce-abc"
+    base = f"https://example.test/webhook?a=1&b=2.{nonce}"
+    sig = _sign_base(base)
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce)
+
+
+def test_verify_webhook_signature_v3_percent_encoded_path() -> None:
+    """Plivo signs the percent-decoded path."""
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook/%2Fencoded"
+    nonce = "nonce-abc"
+    base = f"https://example.test/webhook//encoded.{nonce}"
+    sig = _sign_base(base)
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce)
+
+
+def test_verify_webhook_signature_v3_comma_separated() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook"
+    nonce = "nonce-abc"
+    good = _sign_base(f"{url}.{nonce}")
+    other = base64.b64encode(b"y" * 32).decode()
+    # valid second signature accepted
+    assert provider.verify_webhook_signature(
+        url, b"", f"{other}, {good}", AUTH_TOKEN, nonce=nonce
+    )
+    # all-invalid list rejected
     bad = base64.b64encode(b"x" * 32).decode()
-    assert not provider.verify_webhook_signature(url, b"", bad, AUTH_TOKEN, nonce=nonce)
-    # wrong token
-    sig = _v3_signature(url, nonce, "wrong-token")
-    assert not provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce)
+    assert not provider.verify_webhook_signature(
+        url, b"", f"{other},{bad}", AUTH_TOKEN, nonce=nonce
+    )
+
+
+def test_verify_webhook_signature_v3_legacy_concatenation_rejected() -> None:
+    """Herald's pre-fix concatenation (no separators) must not validate."""
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook"
+    nonce = "nonce-abc"
+    params = {"Key": "value"}
+    legacy_base = url + "Key" + "value" + nonce
+    legacy_sig = _sign_base(legacy_base)
+    assert not provider.verify_webhook_signature(
+        url, b"", legacy_sig, AUTH_TOKEN, nonce=nonce, params=params
+    )
+    # legacy no-params form (url + nonce, missing the dot) also rejected
+    legacy_no_params = _sign_base(url + nonce)
+    assert not provider.verify_webhook_signature(
+        url, b"", legacy_no_params, AUTH_TOKEN, nonce=nonce
+    )
+
+
+def test_verify_webhook_signature_v3_tampering_rejected() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook?a=1"
+    nonce = "nonce-abc"
+    params = {"Key": "value"}
+    base = f"https://example.test/webhook?a=1.Keyvalue.{nonce}"
+    sig = _sign_base(base)
+    # valid baseline
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce, params=params)
+    # tampered query param
+    assert not provider.verify_webhook_signature(
+        "https://example.test/webhook?a=2", b"", sig, AUTH_TOKEN, nonce=nonce, params=params
+    )
+    # tampered POST param
+    assert not provider.verify_webhook_signature(
+        url, b"", sig, AUTH_TOKEN, nonce=nonce, params={"Key": "tampered"}
+    )
+    # wrong nonce
+    assert not provider.verify_webhook_signature(
+        url, b"", sig, AUTH_TOKEN, nonce="nonce-other", params=params
+    )
     # missing signature
-    assert not provider.verify_webhook_signature(url, b"", None, AUTH_TOKEN, nonce=nonce)
+    assert not provider.verify_webhook_signature(
+        url, b"", None, AUTH_TOKEN, nonce=nonce, params=params
+    )
+    # wrong token
+    wrong = _sign_base(base, token="wrong-token")
+    assert not provider.verify_webhook_signature(
+        url, b"", wrong, AUTH_TOKEN, nonce=nonce, params=params
+    )
+
+
+def test_compute_signature_v3_roundtrip() -> None:
+    provider = make_provider(lambda r: httpx.Response(200))
+    url = "https://example.test/webhook?a=1"
+    nonce = "nonce-abc"
+    params = {"Key": "value"}
+    sig = ByoPlivoProvider.compute_signature_v3(url, nonce, AUTH_TOKEN, params)
+    assert provider.verify_webhook_signature(url, b"", sig, AUTH_TOKEN, nonce=nonce, params=params)
 
 
 def test_verify_webhook_signature_v2_params() -> None:
