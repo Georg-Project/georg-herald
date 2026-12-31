@@ -849,9 +849,9 @@ def create_ui_router(
                             except Exception:
                                 cookie_number = None
                         number = (
-                            normalize_phone(verify_number)
-                            if verify_number
-                            else (normalize_phone(cookie_number) if cookie_number else None)
+                            normalize_phone(cookie_number)
+                            if cookie_number
+                            else (normalize_phone(verify_number) if verify_number else None)
                         )
                         if number:
                             church.default_caller_id = box.encrypt(number)

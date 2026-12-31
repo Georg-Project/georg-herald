@@ -1974,3 +1974,50 @@ def test_audio_page_uses_saved_telnyx_dialin_without_env(tmp_path: Path) -> None
     response = client.get("/audio")
     assert response.status_code == 200
     assert "+15125550199" in response.text
+
+
+def test_caller_id_otp_confirm_marks_verified_cookie_number_not_prefilled_caller_id(
+    tmp_path: Path,
+) -> None:
+    """When verifying a different number than the saved/prefilled caller ID,
+    OTP confirmation must mark the verified cookie number rather than the
+    repopulated verify_number form field."""
+    from herald.db.models import CallerIdAttestation
+
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.default_caller_id = box.encrypt("+15125550100")
+        session.commit()
+
+    login_admin(client)
+    token = csrf(client)
+    # Request OTP for a *different* number (+15125550199).
+    resp = client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "initiate_caller_id",
+            "verify_number": "512-555-0199",
+        },
+    )
+    assert resp.status_code == 303
+    # Confirm OTP while the form carries the repopulated old caller ID (+15125550100).
+    resp = client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "verify_caller_id",
+            "verify_number": "+15125550100",
+            "verify_otp": "654321",
+        },
+    )
+    assert resp.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.default_caller_id is not None
+        assert box.decrypt(church.default_caller_id) == "+15125550199"
+        assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
