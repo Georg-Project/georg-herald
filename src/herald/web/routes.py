@@ -220,6 +220,16 @@ def create_ui_router(
         except Exception:
             return None
 
+    def effective_dialin_number(session: Session | None = None) -> str | None:
+        if settings.dialin_number:
+            return settings.dialin_number
+        if session is not None:
+            church = get_church(session)
+            return decrypt_or_none(church.telnyx_dialin_number_enc) if church else None
+        with session_factory() as new_session:
+            church = get_church(new_session)
+            return decrypt_or_none(church.telnyx_dialin_number_enc) if church else None
+
     def oidc_runtime() -> OIDCRuntimeConfig:
         return resolve_oidc_config(settings, session_factory)
 
@@ -623,16 +633,26 @@ def create_ui_router(
 
     # -- settings ------------------------------------------------------------
 
-    @router.get("/settings", response_class=HTMLResponse)
-    def settings_page(request: Request, flash: str | None = None) -> Response:
-        try:
-            user = require_role(request, UserRole.ADMIN)
-        except RedirectToLoginError:
-            return redirect("/login")
-        except PermissionError:
-            return Response(status_code=403, content="insufficient role")
+    def render_settings_page(
+        request: Request,
+        user: User,
+        *,
+        flash: str | None = None,
+        autoconfigure_did: str = "",
+        autoconfigure_answer_url: str = "",
+        default_caller_id_input: str = "",
+        church_phone_number_input: str = "",
+        verify_number_input: str = "",
+        telnyx_did_options: list[dict[str, str]] | None = None,
+    ) -> HTMLResponse:
         with session_factory() as session:
             church = get_church(session)
+            remembered_caller = (
+                decrypt_or_none(church.default_caller_id) if church is not None else None
+            )
+            remembered_dialin = (
+                decrypt_or_none(church.telnyx_dialin_number_enc) if church is not None else None
+            )
             data: dict[str, object] = {
                 "church": church,
                 "plivo_configured": bool(church and church.plivo_auth_id_enc),
@@ -654,9 +674,29 @@ def create_ui_router(
                 "telnyx_dialin_answer_url": (
                     f"{settings.base_url}/webhooks/telnyx/voice/record/answer"
                 ),
+                "autoconfigure_did": autoconfigure_did,
+                "autoconfigure_answer_url": autoconfigure_answer_url,
+                "default_caller_id_input": default_caller_id_input or remembered_caller or "",
+                "church_phone_number_input": church_phone_number_input
+                or default_caller_id_input
+                or remembered_caller
+                or "",
+                "verify_number_input": verify_number_input or remembered_caller or "",
+                "telnyx_did_options": telnyx_did_options,
+                "telnyx_dialin_number_masked": (
+                    DncService.mask_phone(remembered_dialin) if remembered_dialin else None
+                ),
                 "caller_id_masked": None,
                 "sms_from_masked": None,
-                "attestation": church.caller_id_attestation.value if church else "unknown",
+                "attestation": (
+                    {
+                        CallerIdAttestation.PLIVO_DID: "provider-owned number",
+                        CallerIdAttestation.VERIFIED_EXTERNAL: "verified external number",
+                        CallerIdAttestation.UNKNOWN: "unverified",
+                    }.get(church.caller_id_attestation, "unverified")
+                    if church
+                    else "unverified"
+                ),
                 "ten_dlc_status": (church.sms_10dlc_status.value if church else "unconfigured"),
                 "ten_dlc_detail": None,
                 "oidc_config": oidc_runtime(),
@@ -668,13 +708,27 @@ def create_ui_router(
                 "flash": flash,
             }
             if church is not None:
-                caller = decrypt_or_none(church.default_caller_id)
+                caller = remembered_caller
                 if caller:
                     data["caller_id_masked"] = DncService.mask_phone(caller)
                 sms_from = decrypt_or_none(church.sms_from_number)
                 if sms_from:
                     data["sms_from_masked"] = DncService.mask_phone(sms_from)
-        return templates.TemplateResponse(request, "settings.html", context(request, user, **data))
+        response = templates.TemplateResponse(
+            request, "settings.html", context(request, user, **data)
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @router.get("/settings", response_class=HTMLResponse)
+    def settings_page(request: Request, flash: str | None = None) -> Response:
+        try:
+            user = require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        return render_settings_page(request, user, flash=flash)
 
     @router.post("/settings")
     async def settings_submit(
@@ -692,6 +746,7 @@ def create_ui_router(
         telnyx_connection_id: Annotated[str, Form()] = "",
         telnyx_public_key: Annotated[str, Form()] = "",
         default_caller_id: Annotated[str, Form()] = "",
+        church_phone_number: Annotated[str, Form()] = "",
         sms_from_number: Annotated[str, Form()] = "",
         verify_number: Annotated[str, Form()] = "",
         verify_otp: Annotated[str, Form()] = "",
@@ -794,9 +849,9 @@ def create_ui_router(
                             except Exception:
                                 cookie_number = None
                         number = (
-                            normalize_phone(verify_number)
-                            if verify_number
-                            else (normalize_phone(cookie_number) if cookie_number else None)
+                            normalize_phone(cookie_number)
+                            if cookie_number
+                            else (normalize_phone(verify_number) if verify_number else None)
                         )
                         if number:
                             church.default_caller_id = box.encrypt(number)
@@ -826,6 +881,18 @@ def create_ui_router(
                         pass
                 return redirect("/settings")
 
+            existing_caller = (
+                decrypt_or_none(church.default_caller_id) if church_preexists else None
+            )
+            submitted_church_phone = (
+                normalize_phone(church_phone_number) if church_phone_number.strip() else None
+            )
+            submitted_default_caller = (
+                normalize_phone(default_caller_id) if default_caller_id.strip() else None
+            )
+            submitted_verify_number = (
+                normalize_phone(verify_number) if verify_number.strip() else None
+            )
             # action == "save"
             if oidc_recovery_mode and (
                 not church_preexists
@@ -846,9 +913,19 @@ def create_ui_router(
                     telnyx_connection_id.strip()
                     and telnyx_connection_id.strip() != (church.telnyx_connection_id or "")
                 )
-                or default_caller_id.strip()
+                or (
+                    church_phone_number.strip()
+                    and (existing_caller is None or submitted_church_phone != existing_caller)
+                )
+                or (
+                    default_caller_id.strip()
+                    and (existing_caller is None or submitted_default_caller != existing_caller)
+                )
                 or sms_from_number.strip()
-                or verify_number.strip()
+                or (
+                    verify_number.strip()
+                    and (existing_caller is None or submitted_verify_number != existing_caller)
+                )
                 or verify_otp.strip()
             ):
                 return Response(
@@ -891,11 +968,13 @@ def create_ui_router(
                 church.telnyx_connection_id = telnyx_connection_id.strip()
             if telnyx_public_key.strip():
                 church.telnyx_public_key_enc = box.encrypt(telnyx_public_key.strip())
-            caller = normalize_phone(default_caller_id) if default_caller_id.strip() else None
+            caller_input = church_phone_number.strip() or default_caller_id.strip()
+            caller = normalize_phone(caller_input) if caller_input else None
             if caller:
-                church.default_caller_id = box.encrypt(caller)
-                if church.caller_id_attestation == CallerIdAttestation.UNKNOWN:
-                    church.caller_id_attestation = CallerIdAttestation.PLIVO_DID
+                existing_caller = decrypt_or_none(church.default_caller_id)
+                if existing_caller != caller:
+                    church.default_caller_id = box.encrypt(caller)
+                    church.caller_id_attestation = CallerIdAttestation.UNKNOWN
             # SMS configuration cannot be mutated while SMS is disabled.
             sms_from = (
                 normalize_phone(sms_from_number)
@@ -948,11 +1027,17 @@ def create_ui_router(
     async def telnyx_autoconfigure(
         request: Request,
         csrf_token: Annotated[str, Form()] = "",
+        telnyx_api_key: Annotated[str, Form()] = "",
+        telnyx_public_key: Annotated[str, Form()] = "",
         autoconfigure_did: Annotated[str, Form()] = "",
         autoconfigure_answer_url: Annotated[str, Form()] = "",
+        church_phone_number: Annotated[str, Form()] = "",
+        default_caller_id: Annotated[str, Form()] = "",
+        verify_number: Annotated[str, Form()] = "",
+        did_choice: Annotated[str, Form()] = "",
     ) -> Response:
         try:
-            require_role(request, UserRole.ADMIN)
+            user = require_role(request, UserRole.ADMIN)
         except RedirectToLoginError:
             return redirect("/login")
         except PermissionError:
@@ -969,48 +1054,181 @@ def create_ui_router(
         def flash_redirect(message: str) -> Response:
             return redirect(f"/settings?flash={urllib.parse.quote(message)}")
 
+        caller_input = church_phone_number.strip() or default_caller_id.strip()
+        caller = normalize_phone(caller_input) if caller_input else None
+
+        def render_error(message: str) -> HTMLResponse:
+            return render_settings_page(
+                request,
+                user,
+                flash=message,
+                autoconfigure_did=autoconfigure_did,
+                autoconfigure_answer_url=autoconfigure_answer_url,
+                church_phone_number_input=caller_input,
+                default_caller_id_input=caller_input,
+                verify_number_input=verify_number,
+            )
+
+        if caller_input and caller is None:
+            return render_error("Enter a valid US phone number for the church phone number.")
+
         from herald.providers.telnyx import (
             ByoTelnyxProvider,
             TelnyxAutoconfigureError,
+            mask_e164,
         )
+
+        submitted_api_key = telnyx_api_key.strip()
+        submitted_public_key = telnyx_public_key.strip()
 
         with session_factory() as session:
             church = get_church(session)
-            api_key: str | None = None
-            if church is not None and church.telnyx_api_key_enc:
+            if caller:
+                if church is None:
+                    church = ChurchSettings(church_name="My Church")
+                    session.add(church)
+                    session.flush()
+                existing_caller = decrypt_or_none(church.default_caller_id)
+                if existing_caller != caller:
+                    church.default_caller_id = box.encrypt(caller)
+                    church.caller_id_attestation = CallerIdAttestation.UNKNOWN
+                session.commit()
+
+            api_key: str | None = submitted_api_key or None
+            if api_key is None and church is not None and church.telnyx_api_key_enc:
                 try:
                     api_key = box.decrypt(church.telnyx_api_key_enc)
                 except Exception:
                     api_key = None
             if not api_key:
-                return flash_redirect(
+                return render_error(
                     "Save your Telnyx API key first, then run auto-configure."
                 )
-            did = normalize_phone(autoconfigure_did) if autoconfigure_did.strip() else None
-            if did is None and settings.dialin_number:
-                did = normalize_phone(settings.dialin_number)
+
+            manual_did_input = autoconfigure_did.strip()
+            manual_did = normalize_phone(manual_did_input) if manual_did_input else None
+            if manual_did_input and manual_did is None:
+                return render_error("Enter a valid US phone number for the manual dial-in number.")
+            if manual_did is None and settings.dialin_number:
+                manual_did = normalize_phone(settings.dialin_number)
             answer_url = autoconfigure_answer_url.strip() or None
             if answer_url is not None and not answer_url.startswith(("https://", "http://")):
-                return flash_redirect("Custom wake URL must start with https:// or http://")
+                return render_error("Custom wake URL must start with https:// or http://")
             provider = ByoTelnyxProvider(
                 api_key, (church.telnyx_connection_id or "") if church is not None else ""
             )
             try:
                 result = await provider.autoconfigure(
                     settings.base_url,
-                    dialin_number=did,
+                    dialin_number=manual_did,
                     dialin_answer_url=answer_url,
                 )
             except TelnyxAutoconfigureError as exc:
-                return flash_redirect(f"Telnyx auto-configure failed: {exc}")
+                await provider.aclose()
+                return render_error(f"Telnyx auto-configure failed: {exc}")
             except Exception:
-                return flash_redirect(
+                await provider.aclose()
+                return render_error(
+                    "Telnyx auto-configure failed: could not reach the Telnyx API."
+                )
+
+            # Auto-configuration succeeded, so inline replacement credentials are
+            # proven valid before they may overwrite the saved working credentials.
+            if church is None:
+                church = ChurchSettings(church_name="My Church")
+                session.add(church)
+            if submitted_api_key:
+                church.telnyx_api_key_enc = box.encrypt(submitted_api_key)
+            if submitted_public_key:
+                church.telnyx_public_key_enc = box.encrypt(submitted_public_key)
+            elif result.public_key:
+                church.telnyx_public_key_enc = box.encrypt(result.public_key)
+            church.telnyx_connection_id = result.call_control_application_id
+            session.commit()
+
+            selected_did: str | None = None
+            selected_did_masked: str | None = None
+            did_purchased = False
+            did_order_pending = False
+            choice = did_choice.strip()
+            try:
+                if manual_did:
+                    if result.bound_did_masked:
+                        selected_did = manual_did
+                        selected_did_masked = result.bound_did_masked
+                else:
+                    existing_numbers = await provider.list_phone_numbers()
+                    reference_number = caller
+                    if reference_number is None and church is not None:
+                        reference_number = decrypt_or_none(church.default_caller_id)
+                    if existing_numbers and not choice:
+                        return render_settings_page(
+                            request,
+                            user,
+                            flash=(
+                                "Telnyx apps are configured. Choose which existing phone "
+                                "number Herald should use, or buy the closest new local number."
+                            ),
+                            autoconfigure_did=autoconfigure_did,
+                            autoconfigure_answer_url=autoconfigure_answer_url,
+                            church_phone_number_input=caller_input,
+                            default_caller_id_input=caller_input,
+                            verify_number_input=verify_number,
+                            telnyx_did_options=existing_numbers,
+                        )
+                    if choice == "buy_new" or (not choice and not existing_numbers):
+                        if await provider.has_pending_number_order(result.texml_application_id):
+                            did_order_pending = True
+                        else:
+                            closest = await provider.find_closest_available_number(reference_number)
+                            if closest is None:
+                                raise TelnyxAutoconfigureError(
+                                    "Telnyx did not return an available US local phone number."
+                                )
+                            _order_id, order_state = await provider.purchase_phone_number(
+                                closest, result.texml_application_id
+                            )
+                            if order_state == "success":
+                                selected_did = normalize_phone(closest) or closest
+                                selected_did_masked = mask_e164(selected_did)
+                                did_purchased = True
+                            else:
+                                did_order_pending = True
+                    elif choice:
+                        choice_normalized = normalize_phone(choice)
+                        selected_row: dict[str, str] | None = None
+                        for row in existing_numbers:
+                            row_number = row.get("phone_number", "")
+                            if (
+                                choice == row.get("id")
+                                or choice == row_number
+                                or (
+                                    choice_normalized is not None
+                                    and choice_normalized == normalize_phone(row_number)
+                                )
+                            ):
+                                selected_row = row
+                                break
+                        if selected_row is None:
+                            raise TelnyxAutoconfigureError(
+                                "The selected phone number is no longer on this Telnyx account."
+                            )
+                        await provider.bind_phone_number(
+                            selected_row["id"], result.texml_application_id
+                        )
+                        selected_did = selected_row["phone_number"]
+                        selected_did_masked = mask_e164(selected_did)
+            except TelnyxAutoconfigureError as exc:
+                return render_error(f"Telnyx auto-configure failed: {exc}")
+            except Exception:
+                return render_error(
                     "Telnyx auto-configure failed: could not reach the Telnyx API."
                 )
             finally:
                 await provider.aclose()
-            if church is not None:
-                church.telnyx_connection_id = result.call_control_application_id
+
+            if selected_did and selected_did_masked and church is not None:
+                church.telnyx_dialin_number_enc = box.encrypt(selected_did)
                 session.commit()
         verb_cc = "created" if result.call_control_application_created else "updated"
         verb_texml = "created" if result.texml_application_created else "updated"
@@ -1018,8 +1236,16 @@ def create_ui_router(
             f"Telnyx configured: Call Control app {verb_cc} and saved as the "
             f"connection ID; TeXML dial-in app {verb_texml}."
         )
-        if result.bound_did_masked:
-            message += f" Dial-in number {result.bound_did_masked} bound to the TeXML app."
+        if result.public_key and not submitted_public_key:
+            message += " Webhook Public Key fetched and saved."
+        if selected_did_masked:
+            verb = "purchased and bound" if did_purchased else "bound"
+            message += f" Dial-in number {selected_did_masked} {verb} to the TeXML app."
+        elif did_order_pending:
+            message += (
+                " A local phone number order was submitted to Telnyx and is pending activation; "
+                "re-run Auto-configure once active to finish binding it."
+            )
         for warning in result.warnings:
             message += f" {warning}"
         return flash_redirect(message)
@@ -1058,7 +1284,7 @@ def create_ui_router(
                 "speaker_name": speaker_name,
                 "flash": flash,
                 "error": error,
-                "dialin_number": settings.dialin_number,
+                "dialin_number": effective_dialin_number(),
             },
             status_code=status_code,
         )
@@ -1170,7 +1396,8 @@ def create_ui_router(
             if kind == "drop"
             else hash_request_token(token, settings.secret_key)
         )
-        if not settings.dialin_number or dialin_service is None:
+        dialin_number = effective_dialin_number()
+        if not dialin_number or dialin_service is None:
             return guest_not_found()
         with session_factory() as session:
             recording_request = None
@@ -1215,7 +1442,7 @@ def create_ui_router(
             title=title if kind == "record" else "",
             speaker_name=speaker,
             flash=(
-                f"Call {settings.dialin_number} and enter code {pin[:3]}-{pin[3:]} "
+                f"Call {dialin_number} and enter code {pin[:3]}-{pin[3:]} "
                 f"within {settings.dialin_pin_ttl_minutes} minutes."
             ),
         )
@@ -1343,7 +1570,8 @@ def create_ui_router(
             standing_phone_enabled = bool(church and church.standing_phone_enabled)
             dropbox_enabled = bool(church and church.dropbox_enabled)
             dialin_sessions: list[DialInRecordingSession] = []
-            if settings.dialin_number:
+            dialin_number = effective_dialin_number(session)
+            if dialin_number:
                 now = datetime.now(UTC)
                 dialin_sessions = list(
                     session.execute(
@@ -1376,7 +1604,7 @@ def create_ui_router(
                 assets=assets,
                 error=error,
                 flash=flash,
-                dialin_number=settings.dialin_number,
+                dialin_number=dialin_number,
                 dialin_sessions=dialin_sessions,
                 inbox_items=inbox_items,
                 recording_requests=recording_requests,
@@ -1410,7 +1638,8 @@ def create_ui_router(
             return Response(status_code=403, content="insufficient role")
         if not entitlement().can_send_blasts:
             return Response(status_code=403, content="entitlement suspended: read-only mode")
-        if not settings.dialin_number or dialin_service is None:
+        dialin_number = effective_dialin_number()
+        if not dialin_number or dialin_service is None:
             return Response(status_code=403, content="dial-in recording is not configured")
         try:
             with session_factory() as session:
@@ -1422,7 +1651,7 @@ def create_ui_router(
             return Response(status_code=503, content="could not allocate a PIN; try again")
         formatted_pin = f"{pin[:3]}-{pin[3:]}"
         flash = (
-            f"Call {settings.dialin_number} and enter code {formatted_pin} "
+            f"Call {dialin_number} and enter code {formatted_pin} "
             f"(expires in {settings.dialin_pin_ttl_minutes} minutes)"
         )
         return render_audio_page(request, user, flash=flash)
@@ -1494,7 +1723,8 @@ def create_ui_router(
         if isinstance(result, Response):
             return result
         user = result
-        if not settings.dialin_number or dialin_service is None:
+        dialin_number = effective_dialin_number()
+        if not dialin_number or dialin_service is None:
             return Response(status_code=403, content="dial-in recording is not configured")
         with session_factory() as session:
             church = ensure_church(session)
@@ -1515,7 +1745,7 @@ def create_ui_router(
             if old_standing_session_id and old_standing_session_id != standing_session_id:
                 await dialin_service.disable_standing_code(old_standing_session_id)
         flash = (
-            f"Standing recording code {code[:3]}-{code[3:]} enabled for {settings.dialin_number}. "
+            f"Standing recording code {code[:3]}-{code[3:]} enabled for {dialin_number}. "
             "Save it now; it will not be shown again."
         )
         return render_audio_page(request, user, flash=flash)

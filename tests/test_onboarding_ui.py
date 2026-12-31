@@ -313,7 +313,7 @@ def test_checklist_links_to_day1_surfaces(env) -> None:
     _s, _a, client, _t, _f = env
     login_admin(client)
     page = client.get("/")
-    assert "/settings#plivo" in page.text
+    assert "/settings#telnyx" in page.text
     assert "/blasts/new" in page.text
     assert "/audio" in page.text
 
@@ -324,7 +324,7 @@ def test_sender_sees_checklist_without_settings_links(env) -> None:
     page = client.get("/")
     assert "Day-1 setup checklist" in page.text
     # /settings is admin-only; senders must not be linked to a 403 page.
-    assert "/settings#plivo" not in page.text
+    assert "/settings#telnyx" not in page.text
     assert 'href="/settings"' not in page.text
 
 

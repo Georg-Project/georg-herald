@@ -1012,7 +1012,7 @@ def test_onboarding_telnyx_credentials_count(tmp_path: Path) -> None:
 # -- migration ----------------------------------------------------------------
 
 
-def test_alembic_reaches_0009(tmp_path: Path) -> None:
+def test_alembic_reaches_0010(tmp_path: Path) -> None:
     from alembic import command
     from alembic.config import Config
 
@@ -1025,7 +1025,7 @@ def test_alembic_reaches_0009(tmp_path: Path) -> None:
     conn = sqlite3.connect(db_path)
     try:
         revision = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert revision is not None and revision[0] == "0009_telnyx_provider"
+        assert revision is not None and revision[0] == "0010_telnyx_dialin_number"
         columns = {
             row[1] for row in conn.execute("PRAGMA table_info(church_settings)").fetchall()
         }
@@ -1133,6 +1133,9 @@ def autoconfigure_transport(
     existing: bool = False,
     with_did: bool = True,
     fail_status: int | None = None,
+    order_status: int | None = None,
+    order_state: str = "success",
+    pending_orders: bool = False,
 ) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
     """Mock Telnyx API for auto-configuration.
 
@@ -1191,6 +1194,23 @@ def autoconfigure_transport(
             return httpx.Response(200, json={"data": rows})
         if path == "/v2/phone_numbers/pn-1":
             return httpx.Response(200, json={"data": {"id": "pn-1"}})
+        if path == "/v2/available_phone_numbers" and method == "GET":
+            return httpx.Response(
+                200, json={"data": [{"phone_number": "+15125550199"}]}
+            )
+        if path == "/v2/number_orders" and method == "GET":
+            rows = (
+                [{"id": "order-pending-1", "status": "pending", "connection_id": texml_id}]
+                if pending_orders
+                else []
+            )
+            return httpx.Response(200, json={"data": rows})
+        if path == "/v2/number_orders" and method == "POST":
+            if order_status is not None:
+                return httpx.Response(order_status, json={"errors": [{"detail": "secret-detail"}]})
+            return httpx.Response(200, json={"data": {"id": "order-1", "status": order_state}})
+        if path == "/v2/public_key" and method == "GET":
+            return httpx.Response(200, json={"data": {"public": "fetched-ed25519-public-key"}})
         return httpx.Response(404)
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler)), requests
@@ -1371,11 +1391,66 @@ def test_autoconfigure_route_fails_cleanly_without_api_key(tmp_path: Path) -> No
         session.commit()
     response = client.post(
         "/settings/telnyx/autoconfigure",
-        data={"csrf_token": csrf(client)},
-        follow_redirects=True,
+        data={
+            "csrf_token": csrf(client),
+            "autoconfigure_did": "+12025550143",
+            "autoconfigure_answer_url": "https://wake.example.com/telnyx/answer",
+            "default_caller_id": "+12025550199",
+            "verify_number": "+12025550188",
+        },
+        follow_redirects=False,
     )
     assert response.status_code == 200
     assert "Save your Telnyx API key first" in response.text
+    assert 'value="+12025550143"' in response.text
+    assert 'value="https://wake.example.com/telnyx/answer"' in response.text
+    assert 'value="+12025550199"' in response.text
+    assert 'value="+12025550188"' in response.text
+
+
+def test_autoconfigure_route_saves_inline_credentials_and_configures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.telnyx_api_key_enc = None
+        church.telnyx_public_key_enc = None
+        session.commit()
+
+    real_client_cls = httpx.AsyncClient
+    autoconf_client, _requests = autoconfigure_transport(existing=False)
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return autoconf_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "telnyx_api_key": "inline-telnyx-key",
+            "autoconfigure_did": "+12025550143",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Telnyx configured" in response.text
+    assert "Webhook Public Key fetched and saved." in response.text
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_api_key_enc is not None
+        assert box.decrypt(church.telnyx_api_key_enc) == "inline-telnyx-key"
+        assert church.telnyx_public_key_enc is not None
+        assert box.decrypt(church.telnyx_public_key_enc) == "fetched-ed25519-public-key"
+        assert church.telnyx_connection_id == "cc-app-1"
 
 
 def test_autoconfigure_route_saves_connection_id(
@@ -1602,3 +1677,415 @@ async def test_autoconfigure_rerun_updates_stale_default_voice_url() -> None:
     assert texml_patches[-1]["voice_url"] == (
         "https://new-host.example.org/webhooks/telnyx/voice/record/answer"
     )
+
+
+def test_settings_autoconfigure_failed_key_does_not_replace_working_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Submitting a rejected replacement API key must leave working saved
+    Telnyx credentials untouched."""
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.telnyx_api_key_enc = box.encrypt("working-api-key")
+        church.telnyx_public_key_enc = box.encrypt("working-public-key")
+        church.telnyx_connection_id = "working-cc-id"
+        session.commit()
+
+    login_admin(client)
+    failing_client, _ = autoconfigure_transport(fail_status=401)
+    real_client_cls = httpx.AsyncClient
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return failing_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "telnyx_api_key": "bad-replacement-key",
+            "telnyx_public_key": "bad-replacement-public-key",
+            "autoconfigure_did": "+15125550199",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    assert "auto-configure failed" in response.text
+    assert "+15125550199" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_api_key_enc is not None
+        assert box.decrypt(church.telnyx_api_key_enc) == "working-api-key"
+        assert church.telnyx_public_key_enc is not None
+        assert box.decrypt(church.telnyx_public_key_enc) == "working-public-key"
+        assert church.telnyx_connection_id == "working-cc-id"
+
+# -- zero-friction DID discovery, picker, and purchase -------------------------
+
+
+@pytest.mark.asyncio
+async def test_find_closest_available_number_uses_npa_nxx_then_area_fallback() -> None:
+    seen: list[httpx.QueryParams] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/available_phone_numbers":
+            params = request.url.params
+            seen.append(params)
+            if "filter[phone_number][starts_with]" in params:
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": [{"phone_number": "+15125550199"}]})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = ByoTelnyxProvider("key", "conn-1", client=client)
+    assert await provider.find_closest_available_number("+15125550100") == "+15125550199"
+    assert len(seen) == 2
+    assert seen[0]["filter[national_destination_code]"] == "512"
+    assert seen[0]["filter[phone_number][starts_with]"] == "555"
+    assert seen[0]["filter[country_code]"] == "US"
+    assert seen[0]["filter[phone_number_type]"] == "local"
+    assert seen[1]["filter[national_destination_code]"] == "512"
+    assert seen[1]["filter[best_effort]"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_find_closest_available_number_falls_back_to_any_us_local() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/available_phone_numbers":
+            if "filter[national_destination_code]" in request.url.params:
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": [{"phone_number": "+17035550111"}]})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = ByoTelnyxProvider("key", "conn-1", client=client)
+    assert await provider.find_closest_available_number("+15125550100") == "+17035550111"
+
+
+def patch_autoconfigure_client(monkeypatch: pytest.MonkeyPatch, telnyx_client) -> None:
+    real_client_cls = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return telnyx_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+
+
+def test_settings_save_remembers_us_church_number_without_verification(tmp_path: Path) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "church_name": "T",
+            "church_phone_number": "(512) 555-0100",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.default_caller_id is not None
+        assert box.decrypt(church.default_caller_id) == "+15125550100"
+        assert church.caller_id_attestation.value == "unknown"
+
+
+def test_autoconfigure_zero_existing_numbers_autobuys_closest_and_remembers_church_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+    autoconf_client, requests = autoconfigure_transport(existing=False, with_did=False)
+    patch_autoconfigure_client(monkeypatch, autoconf_client)
+
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "church_phone_number": "512-555-0100",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "purchased and bound" in response.text
+    order = next(
+        json.loads(r.content)
+        for r in requests
+        if r.method == "POST" and r.url.path == "/v2/number_orders"
+    )
+    assert order == {
+        "phone_numbers": [{"phone_number": "+15125550199"}],
+        "connection_id": "texml-app-1",
+    }
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.default_caller_id is not None
+        assert box.decrypt(church.default_caller_id) == "+15125550100"
+        assert church.caller_id_attestation.value == "unknown"
+        assert church.telnyx_dialin_number_enc is not None
+        assert box.decrypt(church.telnyx_dialin_number_enc) == "+15125550199"
+
+
+def test_autoconfigure_existing_numbers_renders_picker_without_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+    autoconf_client, requests = autoconfigure_transport(existing=False, with_did=True)
+    patch_autoconfigure_client(monkeypatch, autoconf_client)
+
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "church_phone_number": "5125550100",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    assert "Choose your Herald dial-in number" in response.text
+    assert "+12025550143" in response.text
+    assert 'value="buy_new"' in response.text
+    assert "Confirm number" in response.text
+    assert not [r for r in requests if r.url.path == "/v2/number_orders"]
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_autoconfigure_existing_number_choice_binds_and_saves_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+    autoconf_client, requests = autoconfigure_transport(existing=False, with_did=True)
+    patch_autoconfigure_client(monkeypatch, autoconf_client)
+
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "church_phone_number": "5125550100",
+            "did_choice": "pn-1",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    patch = next(
+        json.loads(r.content)
+        for r in requests
+        if r.method == "PATCH" and r.url.path == "/v2/phone_numbers/pn-1"
+    )
+    assert patch == {"connection_id": "texml-app-1"}
+    assert not [r for r in requests if r.url.path == "/v2/number_orders"]
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_dialin_number_enc is not None
+        assert box.decrypt(church.telnyx_dialin_number_enc) == "+12025550143"
+
+
+def test_autoconfigure_buy_new_choice_orders_closest_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+    autoconf_client, requests = autoconfigure_transport(existing=False, with_did=True)
+    patch_autoconfigure_client(monkeypatch, autoconf_client)
+
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "church_phone_number": "+15125550100",
+            "did_choice": "buy_new",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "purchased and bound" in response.text
+    order = next(
+        json.loads(r.content)
+        for r in requests
+        if r.method == "POST" and r.url.path == "/v2/number_orders"
+    )
+    assert order["connection_id"] == "texml-app-1"
+    assert order["phone_numbers"] == [{"phone_number": "+15125550199"}]
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_dialin_number_enc is not None
+        assert box.decrypt(church.telnyx_dialin_number_enc) == "+15125550199"
+
+
+def test_autoconfigure_number_order_error_is_clean_and_preserves_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+    failing_client, _requests = autoconfigure_transport(
+        existing=False, with_did=False, order_status=402
+    )
+    patch_autoconfigure_client(monkeypatch, failing_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "church_phone_number": "(512) 555-0100",
+            "autoconfigure_answer_url": "https://wake.example.com/telnyx/answer",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    assert "HTTP 402" in response.text
+    assert "secret-detail" not in response.text
+    assert "telnyx-api-key-test" not in response.text
+    assert 'value="https://wake.example.com/telnyx/answer"' in response.text
+    assert 'value="(512) 555-0100"' in response.text
+
+
+def test_audio_page_uses_saved_telnyx_dialin_without_env(tmp_path: Path) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.telnyx_dialin_number_enc = box.encrypt("+15125550199")
+        session.commit()
+    response = client.get("/audio")
+    assert response.status_code == 200
+    assert "+15125550199" in response.text
+
+
+def test_caller_id_otp_confirm_marks_verified_cookie_number_not_prefilled_caller_id(
+    tmp_path: Path,
+) -> None:
+    """When verifying a different number than the saved/prefilled caller ID,
+    OTP confirmation must mark the verified cookie number rather than the
+    repopulated verify_number form field."""
+    from herald.db.models import CallerIdAttestation
+
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.default_caller_id = box.encrypt("+15125550100")
+        session.commit()
+
+    login_admin(client)
+    token = csrf(client)
+    # Request OTP for a *different* number (+15125550199).
+    resp = client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "initiate_caller_id",
+            "verify_number": "512-555-0199",
+        },
+    )
+    assert resp.status_code == 303
+    # Confirm OTP while the form carries the repopulated old caller ID (+15125550100).
+    resp = client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "verify_caller_id",
+            "verify_number": "+15125550100",
+            "verify_otp": "654321",
+        },
+    )
+    assert resp.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.default_caller_id is not None
+        assert box.decrypt(church.default_caller_id) == "+15125550199"
+        assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
+
+
+def test_autoconfigure_pending_or_failed_number_order_does_not_activate_dialin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending or failed Telnyx number order must not persist or activate
+    an unfulfilled dial-in number."""
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    settings.dialin_number = None
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+
+    pending_client, _ = autoconfigure_transport(
+        existing=False, with_did=False, order_state="pending"
+    )
+    patch_autoconfigure_client(monkeypatch, pending_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "church_phone_number": "512-555-0100"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "pending activation" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_dialin_number_enc is None
+
+    failed_client, _ = autoconfigure_transport(
+        existing=True, with_did=False, order_state="failure"
+    )
+    patch_autoconfigure_client(monkeypatch, failed_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "church_phone_number": "512-555-0100"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    assert "rejected the phone number order" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_dialin_number_enc is None
+
+    # Rerunning while an order is already pending must NOT place a duplicate order.
+    rerun_client, rerun_requests = autoconfigure_transport(
+        existing=True, with_did=False, pending_orders=True
+    )
+    patch_autoconfigure_client(monkeypatch, rerun_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "church_phone_number": "512-555-0100"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "pending activation" in response.text
+    assert not [
+        r for r in rerun_requests if r.method == "POST" and r.url.path == "/v2/number_orders"
+    ]

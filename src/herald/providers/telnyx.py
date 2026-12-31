@@ -61,6 +61,7 @@ class TelnyxAutoconfigureResult:
     texml_application_id: str
     texml_application_created: bool
     bound_did_masked: str | None = None
+    public_key: str | None = None
     warnings: tuple[str, ...] = field(default=())
 
 
@@ -120,9 +121,10 @@ class ByoTelnyxProvider:
                 "Check that the key is correct and active."
             )
         if response.status_code >= 400:
+            endpoint = path.split("?", 1)[0].split("/")[-1].replace("_", " ")
             raise TelnyxAutoconfigureError(
                 f"Telnyx API error (HTTP {response.status_code}) while configuring "
-                f"{path.split('/')[-1].replace('_', ' ')}. Check the Telnyx portal."
+                f"{endpoint}. Check the Telnyx portal."
             )
         return response
 
@@ -252,6 +254,8 @@ class ByoTelnyxProvider:
         if dialin_number:
             bound_did_masked = await self._bind_did(dialin_number, texml_id, warnings)
 
+        public_key = await self.fetch_public_key()
+
         return TelnyxAutoconfigureResult(
             outbound_voice_profile_id=ovp_id,
             outbound_voice_profile_created=ovp_created,
@@ -260,8 +264,146 @@ class ByoTelnyxProvider:
             texml_application_id=texml_id,
             texml_application_created=texml_created,
             bound_did_masked=bound_did_masked,
+            public_key=public_key,
             warnings=tuple(warnings),
         )
+
+    async def list_phone_numbers(self) -> list[dict[str, str]]:
+        """Phone numbers currently present on the Telnyx account."""
+        response = await self._config_request("GET", "phone_numbers")
+        rows = response.json().get("data") or []
+        numbers: list[dict[str, str]] = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            phone_id = str(row.get("id") or "")
+            phone_number = str(row.get("phone_number") or "")
+            if phone_id and phone_number:
+                numbers.append({"id": phone_id, "phone_number": phone_number})
+        return numbers
+
+    async def find_closest_available_number(self, reference_e164: str | None) -> str | None:
+        """Find a US local number as close as possible to ``reference_e164``.
+
+        Proximity order is same NPA-NXX, then same area code with Telnyx
+        best-effort matching, then any available US local number. Telnyx's
+        number-search documentation says ``starts_with`` excludes the country
+        code and, when combined with an area-code filter, contains only the
+        prefix within that area code.
+        """
+        digits = "".join(ch for ch in (reference_e164 or "") if ch.isdigit())
+        searches: list[list[tuple[str, str]]] = []
+        if len(digits) == 11 and digits.startswith("1"):
+            area_code = digits[1:4]
+            exchange = digits[4:7]
+            base = [
+                ("filter[country_code]", "US"),
+                ("filter[phone_number_type]", "local"),
+                ("filter[limit]", "5"),
+                ("filter[quickship]", "true"),
+            ]
+            searches.append(
+                base
+                + [
+                    ("filter[national_destination_code]", area_code),
+                    ("filter[phone_number][starts_with]", exchange),
+                ]
+            )
+            searches.append(
+                base
+                + [
+                    ("filter[national_destination_code]", area_code),
+                    ("filter[best_effort]", "true"),
+                ]
+            )
+        searches.append(
+            [
+                ("filter[country_code]", "US"),
+                ("filter[phone_number_type]", "local"),
+                ("filter[limit]", "1"),
+                ("filter[quickship]", "true"),
+            ]
+        )
+        for params in searches:
+            query = urllib.parse.urlencode(params)
+            response = await self._config_request("GET", f"available_phone_numbers?{query}")
+            rows = response.json().get("data") or []
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict):
+                    phone_number = str(row.get("phone_number") or "")
+                    if phone_number:
+                        return phone_number
+        return None
+
+    async def has_pending_number_order(self, connection_id: str) -> bool:
+        """Return True if the Telnyx account already has a pending number order
+        targeting ``connection_id``."""
+        response = await self._config_request(
+            "GET", "number_orders?filter%5Bstatus%5D=pending&page%5Bsize%5D=25"
+        )
+        rows = response.json().get("data") or []
+        return any(
+            isinstance(row, dict) and str(row.get("connection_id") or "") == connection_id
+            for row in (rows if isinstance(rows, list) else [])
+        )
+
+    async def purchase_phone_number(
+        self, phone_e164: str, connection_id: str
+    ) -> tuple[str, str]:
+        """Order ``phone_e164`` and bind it to ``connection_id`` in one order.
+
+        Returns ``(order_id, status)`` where ``status`` is the lowercased
+        Telnyx order status (e.g. ``"success"`` or ``"pending"``). Raises
+        ``TelnyxAutoconfigureError`` if Telnyx reports a failed order or omits
+        the order id.
+        """
+        response = await self._config_request(
+            "POST",
+            "number_orders",
+            {
+                "phone_numbers": [{"phone_number": phone_e164}],
+                "connection_id": connection_id,
+            },
+        )
+        data = response.json().get("data") or {}
+        order_id = str(data.get("id") or "") if isinstance(data, dict) else ""
+        if not order_id:
+            raise TelnyxAutoconfigureError("Telnyx did not return an id for the number order.")
+        status = str(data.get("status") or "").strip().lower() if isinstance(data, dict) else ""
+        if status in ("failure", "failed"):
+            raise TelnyxAutoconfigureError(
+                "Telnyx rejected the phone number order. Check your account balance "
+                "and number settings in Mission Control."
+            )
+        return order_id, status
+
+    async def bind_phone_number(self, phone_id: str, connection_id: str) -> None:
+        """Bind an existing account phone-number resource to a connection."""
+        await self._config_request(
+            "PATCH", f"phone_numbers/{phone_id}", {"connection_id": connection_id}
+        )
+
+    async def fetch_public_key(self) -> str | None:
+        """Fetch the account's base64 Ed25519 webhook signing public key.
+
+        Telnyx returns ``{"data": {"public": "<base64>"}}`` from
+        ``GET /v2/public_key``. Returns ``None`` if unavailable so
+        auto-configure can still complete and allow manual entry under Advanced.
+        """
+        try:
+            response = await self._client.get(self._url("public_key"))
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            data = response.json().get("data") or {}
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        key = str(data.get("public") or data.get("public_key") or "").strip()
+        return key or None
 
     async def _bind_did(
         self, dialin_number: str, texml_app_id: str, warnings: list[str]

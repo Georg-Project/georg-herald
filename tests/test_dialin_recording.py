@@ -654,7 +654,7 @@ def test_alembic_upgrade_includes_0008(tmp_path: Path) -> None:
 
     conn = sqlite3.connect(str(db_path))
     version = conn.execute("select version_num from alembic_version").fetchone()[0]
-    assert version == "0009_telnyx_provider"
+    assert version == "0010_telnyx_dialin_number"
     columns = [r[1] for r in conn.execute("PRAGMA table_info(dialin_recording_sessions)")]
     for expected in (
         "id", "pin_hash", "title", "created_by_id", "status", "call_uuid",
