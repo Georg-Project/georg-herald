@@ -965,3 +965,24 @@ def test_alembic_reaches_0009(tmp_path: Path) -> None:
         assert "telnyx_public_key_enc" in columns
     finally:
         conn.close()
+
+
+def test_cancelled_recipient_never_plays_audio(env, tmp_path: Path) -> None:
+    settings, factory, telephony, _dnc, client = env
+    audio = tmp_path / "a.mp3"
+    audio.write_bytes(b"x")
+    blast_id, recipient_id = make_blast(settings, factory, audio)
+    with factory() as session:
+        recipient = session.get(BlastRecipient, recipient_id)
+        recipient.status = RecipientStatus.CANCELLED
+        session.commit()
+    url = blast_url(blast_id, recipient_id)
+    body = telnyx_event("call.answered", mpc_name="herald-mpc-1")
+    assert post_event(client, url, body).status_code == 200
+    assert telephony.hangups == ["cc-1"]
+    body = telnyx_event("conference.participant.joined", mpc_name="herald-mpc-1")
+    assert post_event(client, url, body).status_code == 200
+    assert telephony.plays == []
+    with factory() as session:
+        recipient = session.get(BlastRecipient, recipient_id)
+        assert recipient.status == RecipientStatus.CANCELLED

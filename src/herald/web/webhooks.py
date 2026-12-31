@@ -482,6 +482,16 @@ def create_webhooks_router(
             else:
                 state = existing_state
 
+            if recipient.status == RecipientStatus.CANCELLED:
+                # Emergency cancellation beat the answer: never start playback
+                # on a cancelled recipient, just tear the leg down.
+                if event_type in ("call.answered", "conference.participant.joined"):
+                    with contextlib.suppress(Exception):
+                        await provider.hangup_call(
+                            recipient.provider_call_uuid or call_control_id
+                        )
+                return Response(status_code=200)
+
             mpc_name = recipient.mpc_name or client_state.get("mpc_name") or ""
             call_uuid = recipient.provider_call_uuid or call_control_id
             audio_url = ""
