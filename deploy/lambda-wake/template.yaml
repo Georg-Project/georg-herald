@@ -9,6 +9,22 @@ Parameters:
   HeraldBaseUrl:
     Type: String
     Description: Public HTTPS base URL for Herald, without a trailing slash.
+  HeraldOriginUrl:
+    Type: String
+    Default: ''
+    Description: Optional direct EC2 origin HTTPS base URL (e.g. https://origin-herald.example.org) probed for /healthz instead of HeraldBaseUrl. Required when CloudFront fronts HeraldBaseUrl, to avoid a CustomErrorResponses wake loop.
+  PublicHostname:
+    Type: String
+    Default: ''
+    Description: Optional public hostname for the CloudFront distribution (e.g. herald.example.org). Enables CloudFront when OriginHostname and AcmCertificateArn are also set.
+  OriginHostname:
+    Type: String
+    Default: ''
+    Description: Optional EC2 origin hostname (the boot-DNS ephemeral-IP record, e.g. origin-herald.example.org). Caddy on the instance terminates TLS for this name.
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN (us-east-1) covering PublicHostname for the CloudFront distribution.
   PlivoAuthToken:
     Type: String
     NoEcho: true
@@ -29,6 +45,12 @@ Parameters:
     Default: 20
     MinValue: 5
     MaxValue: 55
+
+Conditions:
+  EnableCloudFront: !And
+    - !Not [!Equals [!Ref PublicHostname, '']]
+    - !Not [!Equals [!Ref OriginHostname, '']]
+    - !Not [!Equals [!Ref AcmCertificateArn, '']]
 
 Resources:
   WakeExecutionRole:
@@ -79,6 +101,7 @@ Resources:
         Variables:
           EC2_INSTANCE_ID: !Ref InstanceId
           HERALD_BASE_URL: !Ref HeraldBaseUrl
+          HERALD_ORIGIN_URL: !Ref HeraldOriginUrl
           PLIVO_AUTH_TOKEN: !Ref PlivoAuthToken
           TELNYX_PUBLIC_KEY: !Ref TelnyxPublicKey
           WAKE_HEALTHZ_TIMEOUT_SECONDS: !Ref WakeHealthzTimeoutSeconds
@@ -113,6 +136,103 @@ Resources:
       Principal: '*'
       InvokedViaFunctionUrl: true
 
+  # DEC-006 browser failover distribution. Default behavior proxies the EC2
+  # origin (ephemeral-IP boot-DNS record) with caching disabled; origin 5xx
+  # errors fall back to the /_georg_wake zero-JS wake page on the wake Lambda.
+  WakeDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: EnableCloudFront
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: DEC-006 Herald browser failover to the wake Lambda
+        Aliases:
+          - !Ref PublicHostname
+        ViewerCertificate:
+          AcmCertificateArn: !Ref AcmCertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          - Id: HeraldOrigin
+            DomainName: !Ref OriginHostname
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              OriginReadTimeout: 30
+              OriginKeepaliveTimeout: 5
+            ConnectionTimeout: 5
+          - Id: WakeFunctionUrl
+            DomainName: !Select [2, !Split ['/', !GetAtt WakeFunctionUrl.FunctionUrl]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+        DefaultCacheBehavior:
+          TargetOriginId: HeraldOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          # Managed CachingDisabled policy.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          # Managed AllViewerExceptHostHeader origin request policy (Caddy
+          # terminates TLS for OriginHostname, not the public alias).
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        CacheBehaviors:
+          - PathPattern: '/_georg_wake*'
+            TargetOriginId: WakeFunctionUrl
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          - PathPattern: '/telnyx/answer*'
+            TargetOriginId: WakeFunctionUrl
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - POST
+              - PATCH
+              - DELETE
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          - PathPattern: '/plivo/answer*'
+            TargetOriginId: WakeFunctionUrl
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - POST
+              - PATCH
+              - DELETE
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        CustomErrorResponses:
+          - ErrorCode: 502
+            ResponsePagePath: /_georg_wake
+            ResponseCode: 503
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 503
+            ResponsePagePath: /_georg_wake
+            ResponseCode: 503
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 504
+            ResponsePagePath: /_georg_wake
+            ResponseCode: 503
+            ErrorCachingMinTTL: 0
+
 Outputs:
   WakeFunctionUrl:
     Description: Public wake-up URL. Use this for guest access or append /plivo/answer for Plivo.
@@ -123,3 +243,7 @@ Outputs:
   TelnyxAnswerUrl:
     Description: URL to configure as the BYO Telnyx TeXML application voice URL.
     Value: !Sub '${WakeFunctionUrl.FunctionUrl}telnyx/answer'
+  WakeDistributionDomainName:
+    Condition: EnableCloudFront
+    Description: CloudFront distribution domain for the DEC-006 browser failover endpoint. Point the PublicHostname DNS record at this domain.
+    Value: !GetAtt WakeDistribution.DomainName

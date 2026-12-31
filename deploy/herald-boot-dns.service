@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Publish Herald origin ephemeral IPv4 to Route 53 (DEC-006)
+Documentation=../docs/runbooks/self-hosting.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/herald-boot-dns
+# Best-effort cleanup on graceful shutdown (the idle-watchdog poweroff path):
+# park the origin A record on the unroutable TEST-NET-1 documentation address
+# so the released ephemeral IPv4 cannot serve a dangling origin DNS name while
+# the instance is stopped (parking instead of deleting avoids resolver
+# negative caching, which would delay the next wake). Failure is ignored
+# (the record is republished on next boot regardless).
+ExecStop=-/usr/local/sbin/herald-boot-dns --remove
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

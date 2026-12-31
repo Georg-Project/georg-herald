@@ -54,6 +54,7 @@ def wake(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("HERALD_BASE_URL", "https://herald.example.test")
     monkeypatch.setenv("EC2_INSTANCE_ID", "i-0123456789abcdef0")
     monkeypatch.delenv("PLIVO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("HERALD_ORIGIN_URL", raising=False)
     monkeypatch.setattr(lambda_wake, "_ec2_client", FakeEC2())
     monkeypatch.setattr(lambda_wake, "_probe_healthz", lambda: False)
     return lambda_wake
@@ -652,3 +653,242 @@ def test_telnyx_template_output() -> None:
     assert "TelnyxAnswerUrl" in template
     assert "telnyx/answer" in template
     assert "TelnyxPublicKey" in template
+
+
+# -- DEC-006: reserved /_georg_wake path -------------------------------------
+
+
+def test_georg_wake_returns_503_html_and_starts_stopped_instance(wake) -> None:
+    response = wake.lambda_handler(event(path="/_georg_wake"), None)
+
+    assert response["statusCode"] == 503
+    assert response["headers"]["Cache-Control"] == "no-store"
+    assert response["headers"]["Content-Type"].startswith("text/html")
+    assert '<meta http-equiv="refresh" content="5">' in response["body"]
+    assert "Starting Georg Herald; this takes about a minute." in response["body"]
+    assert "<script" not in response["body"]
+    assert wake._ec2_client.start_calls == [["i-0123456789abcdef0"]]
+
+
+def test_georg_wake_prefixed_paths_are_routed(wake) -> None:
+    response = wake.lambda_handler(event(path="/_georg_wake/extra"), None)
+
+    assert response["statusCode"] == 503
+    assert "Starting Georg Herald" in response["body"]
+
+
+def test_georg_wake_status_param_returns_200(wake) -> None:
+    response = wake.lambda_handler(event(path="/_georg_wake", query="status=1"), None)
+
+    assert response["statusCode"] == 200
+    assert "Starting Georg Herald" in response["body"]
+
+
+def test_georg_wake_pending_instance_is_not_restarted(wake) -> None:
+    wake._ec2_client.state = "pending"
+
+    response = wake.lambda_handler(event(path="/_georg_wake"), None)
+
+    assert response["statusCode"] == 503
+    assert wake._ec2_client.start_calls == []
+
+
+# -- DEC-006: HERALD_ORIGIN_URL health-probe anti-loop ------------------------
+
+
+def test_health_probe_prefers_origin_url_over_base_url(
+    wake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: dict[str, Any] = {}
+
+    class HealthyResponse:
+        status = 200
+
+        def __enter__(self) -> "HealthyResponse":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(request: Any, timeout: int) -> HealthyResponse:
+        calls["url"] = request.full_url
+        return HealthyResponse()
+
+    monkeypatch.setenv("HERALD_ORIGIN_URL", "https://origin-herald.example.test/")
+    monkeypatch.setattr(wake, "_probe_healthz", ORIGINAL_PROBE_HEALTHZ)
+    monkeypatch.setattr(wake.urllib.request, "urlopen", fake_urlopen)
+
+    assert wake._probe_healthz() is True
+    assert calls["url"] == "https://origin-herald.example.test/healthz"
+
+
+def test_health_probe_falls_back_to_base_url_when_origin_unset(
+    wake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: dict[str, Any] = {}
+
+    class HealthyResponse:
+        status = 200
+
+        def __enter__(self) -> "HealthyResponse":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(request: Any, timeout: int) -> HealthyResponse:
+        calls["url"] = request.full_url
+        return HealthyResponse()
+
+    monkeypatch.setattr(wake, "_probe_healthz", ORIGINAL_PROBE_HEALTHZ)
+    monkeypatch.setattr(wake.urllib.request, "urlopen", fake_urlopen)
+
+    assert wake._probe_healthz() is True
+    assert calls["url"] == "https://herald.example.test/healthz"
+
+
+def test_telnyx_redirect_targets_base_url_even_with_origin_url(
+    wake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERALD_ORIGIN_URL", "https://origin-herald.example.test")
+    monkeypatch.setattr(wake, "_probe_healthz", lambda: True)
+
+    response = wake.lambda_handler(telnyx_event(), None)
+    redirect = ET.fromstring(response["body"]).find("Redirect")
+
+    assert redirect is not None
+    assert redirect.text == (
+        "https://herald.example.test/webhooks/telnyx/voice/record/answer"
+    )
+
+
+def test_telnyx_booting_redirect_is_absolute_through_cloudfront_host(wake) -> None:
+    """A CloudFront-fronted /telnyx/answer passes the public host header through,
+    so the self-redirect stays on the public hostname for bounded retries."""
+    response = wake.lambda_handler(
+        telnyx_event(headers={"host": "herald.example.test"}), None
+    )
+    redirect = ET.fromstring(response["body"]).find("Redirect")
+
+    assert redirect is not None
+    assert redirect.text == "https://herald.example.test/telnyx/answer?attempt=2"
+
+
+# -- DEC-006: CloudFront template parity --------------------------------------
+
+
+def test_template_cloudfront_custom_error_responses_match_dec006() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    for code in ("502", "503", "504"):
+        match = re.search(
+            rf"ErrorCode:\s*{code}\s*\n\s*ResponsePagePath:\s*(.+)\n\s*ResponseCode:\s*(\d+)\s*\n\s*ErrorCachingMinTTL:\s*(\d+)",
+            template,
+        )
+        assert match is not None, f"missing CustomErrorResponses entry for {code}"
+        assert match.group(1).strip() == "/_georg_wake"
+        assert match.group(2) == "503"
+        assert match.group(3) == "0"
+
+
+def test_template_cloudfront_uses_managed_caching_disabled_and_all_viewer_policies() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    assert "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" in template  # CachingDisabled
+    assert "b689b0a8-53d0-40ab-baf2-68738e2966ac" in template  # AllViewerExceptHostHeader
+
+
+def test_template_cloudfront_wake_path_behaviors() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    assert "PathPattern: '/_georg_wake*'" in template
+    telnyx = re.search(
+        r"PathPattern: '/telnyx/answer\*'.*?AllowedMethods:(.*?)CachePolicyId:",
+        template,
+        re.DOTALL,
+    )
+    assert telnyx is not None
+    assert "POST" in telnyx.group(1)
+    plivo = re.search(
+        r"PathPattern: '/plivo/answer\*'.*?AllowedMethods:(.*?)CachePolicyId:",
+        template,
+        re.DOTALL,
+    )
+    assert plivo is not None
+    assert "POST" in plivo.group(1)
+    georg_wake = re.search(
+        r"PathPattern: '/_georg_wake\*'.*?AllowedMethods:(.*?)CachePolicyId:",
+        template,
+        re.DOTALL,
+    )
+    assert georg_wake is not None
+    assert "POST" not in georg_wake.group(1)
+
+
+def test_template_cloudfront_is_conditional_and_origin_is_https_only() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    assert "Condition: EnableCloudFront" in template
+    assert "EnableCloudFront:" in template
+    assert "OriginProtocolPolicy: https-only" in template
+    assert re.search(r"Type: AWS::CloudFront::Distribution", template) is not None
+
+
+def test_template_passes_herald_origin_url_env() -> None:
+    template = TEMPLATE_PATH.read_text()
+
+    assert "HeraldOriginUrl:" in template
+    assert "HERALD_ORIGIN_URL: !Ref HeraldOriginUrl" in template
+
+
+# -- DEC-006: boot-DNS ephemeral-IP publisher ---------------------------------
+
+BOOT_DNS_SCRIPT = REPO_ROOT / "deploy" / "herald-boot-dns.sh"
+BOOT_DNS_SERVICE = REPO_ROOT / "deploy" / "herald-boot-dns.service"
+BOOT_DNS_POLICY = REPO_ROOT / "deploy" / "boot-dns-iam-policy.json"
+
+
+def test_boot_dns_script_syntax_and_dec006_shape() -> None:
+    import subprocess
+
+    result = subprocess.run(
+        ["bash", "-n", str(BOOT_DNS_SCRIPT)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+    script = BOOT_DNS_SCRIPT.read_text()
+    assert "/latest/api/token" in script  # IMDSv2 token
+    assert "/latest/meta-data/public-ipv4" in script
+    assert "change-resource-record-sets" in script
+    assert '"TTL": 60' in script
+    assert "/etc/default/herald-boot-dns" in script
+    assert "HERALD_ROUTE53_ZONE_ID" in script
+    assert "HERALD_ORIGIN_HOSTNAME" in script
+
+
+def test_boot_dns_service_runs_once_after_network() -> None:
+    service = BOOT_DNS_SERVICE.read_text()
+
+    assert "Type=oneshot" in service
+    assert "After=network-online.target" in service
+    assert "Wants=network-online.target" in service
+
+
+def test_boot_dns_iam_policy_is_least_privilege() -> None:
+    policy = json.loads(BOOT_DNS_POLICY.read_text())
+
+    upsert_statements = []
+    for statement in policy.get("Statement", []):
+        actions = statement.get("Action", [])
+        if isinstance(actions, str):
+            actions = [actions]
+        if "route53:ChangeResourceRecordSets" in actions:
+            upsert_statements.append(statement)
+    assert len(upsert_statements) == 1
+    statement = upsert_statements[0]
+    assert statement["Resource"].startswith("arn:aws:route53:::hostedzone/")
+    condition = statement.get("Condition", {}).get("ForAllValues:StringEquals", {})
+    assert condition.get("route53:ChangeResourceRecordSetsNormalizedRecordNames"), (
+        "route53:ChangeResourceRecordSets must be scoped by normalized record name"
+    )
+    assert condition.get("route53:ChangeResourceRecordSetsRecordTypes") == ["A"]
