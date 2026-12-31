@@ -399,3 +399,64 @@ def test_oidc_recovery_allows_oidc_tab_save(tmp_path: Path) -> None:
         assert church.oidc_platform_org_id == "org-fixed"
         # Untouched non-OIDC fields retain their saved values.
         assert church.church_name == "Test Church"
+
+
+def test_oidc_recovery_rejects_save_when_no_settings_row(tmp_path: Path) -> None:
+    """Recovery may correct OIDC on an existing row only; creating a fresh row
+    would smuggle a submitted church name past the OIDC-only write boundary."""
+    class SuspendedEntitlements:
+        def current(self):
+            return Entitlement.from_status(EntitlementStatus.SUSPENDED)
+
+    settings = HeraldSettings(
+        database_url=f"sqlite:///{tmp_path}/recovery-empty.db",
+        data_dir=tmp_path / "data",
+        secret_key=SECRET,
+        base_url="http://herald.test",
+        # Environment-managed Georg OIDC makes the runtime provider georg even
+        # with no church settings row, activating break-glass recovery mode.
+        oidc_provider="georg",
+        oidc_client_id=CLIENT_ID,
+    )
+    app = create_app(settings, entitlement_client=SuspendedEntitlements())
+    client = TestClient(app, follow_redirects=False)
+    factory = app.state.session_factory
+    with factory() as session:
+        session.add(
+            User(
+                email="admin@example.org",
+                password_hash=hash_password("break-glass-password"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+        )
+        # No ChurchSettings row.
+        session.commit()
+    page = client.get("/login")
+    token = page.text.split('name="csrf_token" value="')[1].split('"')[0]
+    assert (
+        client.post(
+            "/login",
+            data={
+                "email": "admin@example.org",
+                "password": "break-glass-password",
+                "csrf_token": token,
+            },
+        ).status_code
+        == 303
+    )
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "oidc",
+            "church_name": "Smuggled Name",
+            "oidc_provider": "georg",
+            "oidc_issuer": ISSUER,
+            "oidc_client_id": CLIENT_ID,
+        },
+    )
+    assert response.status_code == 403
+    with factory() as session:
+        assert session.execute(select(ChurchSettings)).scalars().first() is None

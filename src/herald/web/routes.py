@@ -824,6 +824,14 @@ def create_ui_router(
         with session_factory() as session:
             church = get_church(session)
             church_preexists = church is not None
+            if oidc_recovery_mode and not church_preexists:
+                # Recovery permits correcting OIDC on an existing row only;
+                # creating a new row would smuggle in a submitted church name
+                # and default caps outside the OIDC-only write boundary.
+                return Response(
+                    status_code=403,
+                    content="entitlement recovery permits OIDC settings only",
+                )
             if church is None:
                 church = ChurchSettings(church_name=church_name or "My Church")
                 session.add(church)
