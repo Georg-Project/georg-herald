@@ -480,11 +480,11 @@ def test_voice_blast_full_flow(env) -> None:
         assert len(mpc_names) == 2
 
     assert len(telephony.calls) == 2
-    # Numbers are dialed but never appear in any HTML page.
+    # Numbers are dialed; authenticated staff see full numbers on blast detail.
     detail = client.get(f"/blasts/{blast_id}")
     assert detail.status_code == 200
     assert "completed" in detail.text
-    assert PHONE1 not in detail.text
+    assert PHONE1 in detail.text
     # Recipients are still in live-call states (mock webhooks never advance
     # them), so the emergency cancel stays available even though dispatch
     # finished and the blast row reads "completed".
@@ -765,3 +765,140 @@ def test_suspended_entitlement_read_only_enforcement(suspended_env) -> None:
     )
     # DNC export remains available (restrictive but non-destructive).
     assert client.get("/dnc/export.csv").status_code == 200
+
+
+# -- blast detail recipients table --------------------------------------------
+
+
+def _seed_blast_with_recipients(factory, secret: str = SECRET) -> str:
+    from herald.security.crypto import hash_phone
+
+    box = SecretBox(secret)
+    with factory() as session:
+        blast = Blast(
+            title="Recipients test blast",
+            channel=BlastChannel.VOICE,
+            status=BlastStatus.COMPLETED,
+            recipient_count=4,
+        )
+        session.add(blast)
+        session.flush()
+        session.add_all(
+            [
+                BlastRecipient(
+                    blast_id=blast.id,
+                    display_name="Alice",
+                    phone_hash=hash_phone(PHONE1, secret),
+                    phone_e164_enc=box.encrypt(PHONE1),
+                    status=RecipientStatus.COMPLETED,
+                    restart_count=2,
+                    billed_amount_usd=0.0123,
+                ),
+                BlastRecipient(
+                    blast_id=blast.id,
+                    display_name="Bob",
+                    phone_hash=hash_phone(PHONE2, secret),
+                    phone_e164_enc=box.encrypt(PHONE2),
+                    status=RecipientStatus.FAILED,
+                    restart_count=0,
+                    error_message="carrier rejected",
+                ),
+                BlastRecipient(
+                    blast_id=blast.id,
+                    display_name=None,
+                    phone_hash="x" * 64,
+                    phone_e164_enc=b"",
+                    status=RecipientStatus.COMPLETED,
+                    restart_count=1,
+                ),
+                BlastRecipient(
+                    blast_id=blast.id,
+                    display_name="Broken",
+                    phone_hash="y" * 64,
+                    phone_e164_enc=b"not-valid-ciphertext",
+                    status=RecipientStatus.QUEUED,
+                    restart_count=0,
+                ),
+            ]
+        )
+        session.commit()
+        return blast.id
+
+
+def test_blast_detail_renders_recipient_table(env) -> None:
+    _settings, _app, client, _t, factory = env
+    blast_id = _seed_blast_with_recipients(factory)
+    login_admin(client)
+    page = client.get(f"/blasts/{blast_id}")
+    assert page.status_code == 200
+    # Full decrypted numbers shown to authenticated staff while unpurged.
+    assert PHONE1 in page.text
+    assert PHONE2 in page.text
+    assert "Alice" in page.text
+    assert "carrier rejected" in page.text
+    assert "$0.0123" in page.text
+    # Purged and undecryptable rows render cleanly without crashing.
+    assert "(purged)" in page.text
+    assert "(unavailable)" in page.text
+    assert "retention window" in page.text
+    # Voice blast shows restart counts.
+    assert "Restarts" in page.text
+    # Aggregate delivery status card shows all recipients regardless of filter.
+    assert "Delivery status" in page.text
+
+
+def test_blast_detail_no_store_header(env) -> None:
+    _settings, _app, client, _t, factory = env
+    blast_id = _seed_blast_with_recipients(factory)
+    login_admin(client)
+    page = client.get(f"/blasts/{blast_id}")
+    assert page.headers["cache-control"] == "no-store"
+
+
+def test_blast_detail_status_filter(env) -> None:
+    _settings, _app, client, _t, factory = env
+    blast_id = _seed_blast_with_recipients(factory)
+    login_admin(client)
+    page = client.get(f"/blasts/{blast_id}?status=failed")
+    assert page.status_code == 200
+    assert PHONE2 in page.text  # failed recipient shown
+    # completed recipients filtered out of the per-recipient table
+    assert PHONE1 not in page.text
+    assert "Alice" not in page.text
+    assert "Bob" in page.text
+    # Aggregate status counts remain regardless of filter.
+    assert "Delivery status" in page.text
+    assert "completed" in page.text
+    # Invalid filter falls back to showing everything.
+    page = client.get(f"/blasts/{blast_id}?status=bogus")
+    assert page.status_code == 200
+    assert "Alice" in page.text
+    assert "Bob" in page.text
+
+
+def test_blast_detail_unauthenticated_no_leak(env) -> None:
+    _settings, _app, client, _t, factory = env
+    blast_id = _seed_blast_with_recipients(factory)
+    response = client.get(f"/blasts/{blast_id}")
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+    assert PHONE1 not in response.text
+
+
+def test_blast_detail_hides_numbers_past_retention_deadline(env) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    _settings, _app, client, _t, factory = env
+    blast_id = _seed_blast_with_recipients(factory)
+    with factory() as session:
+        blast = session.get(Blast, blast_id)
+        blast.purge_recipients_after = datetime.now(UTC) - timedelta(hours=1)
+        session.commit()
+    login_admin(client)
+    page = client.get(f"/blasts/{blast_id}")
+    assert page.status_code == 200
+    # Retention deadline passed but the hourly purge has not run yet: numbers
+    # must not render even though the ciphertext rows still exist.
+    assert PHONE1 not in page.text
+    assert PHONE2 not in page.text
+    assert "(purged)" in page.text
