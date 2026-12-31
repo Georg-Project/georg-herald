@@ -323,15 +323,18 @@ def test_audio_upload_record_and_signed_playback(env) -> None:
     assert playback.content == b"normalized-mp3-bytes"
 
 
-def test_audio_upload_rejects_bad_extension(env) -> None:
+def test_audio_upload_accepts_any_extension(env) -> None:
     _settings, _app, client, _t, _f = env
     login_admin(client)
-    response = client.post(
-        "/audio/upload",
-        data={"csrf_token": csrf(client), "title": "x"},
-        files={"file": ("notes.txt", b"text", "text/plain")},
-    )
-    assert response.status_code == 422
+    # Extensions are no longer an allowlist: any ffmpeg-decodable file is
+    # accepted (the fake runner stands in for a successful decode).
+    for name in ("notes.aac", "clip.mp4", "noext"):
+        response = client.post(
+            "/audio/upload",
+            data={"csrf_token": csrf(client), "title": "x"},
+            files={"file": (name, b"media-bytes", "application/octet-stream")},
+        )
+        assert response.status_code == 303
 
 
 def test_voice_test_call_end_to_end(env) -> None:

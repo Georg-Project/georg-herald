@@ -256,7 +256,10 @@ class GuestRecordingService:
         try:
             staging.write_bytes(content)
             self._audio.transcode(staging, final)
-            row.duration_seconds = self._audio.probe_duration(final)
+            row.duration_seconds = self._audio.check_decodable(final)
+        except Exception:
+            final.unlink(missing_ok=True)
+            raise
         finally:
             staging.unlink(missing_ok=True)
         row.file_path = str(final)

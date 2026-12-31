@@ -54,7 +54,7 @@ The shared-router standing webhook requires `standing_token`, `channel_id`, `cal
 
 ### Guardrails and retention
 
-Guest submission processing uses the existing `AudioService` validation/transcoding pipeline: 20 MB maximum, allowed audio extensions only, 16 kHz mono MP3, and `loudnorm` normalization.
+Guest submission processing uses the existing `AudioService` validation/transcoding pipeline: 20 MB maximum, any ffmpeg-decodable audio or video container (format detected from magic bytes, not the filename extension), 16 kHz mono MP3, leading/trailing silence trimming (0.2 s padding preserved), and `loudnorm` normalization.
 
 Three durable guardrails are configurable:
 
@@ -67,7 +67,7 @@ Three durable guardrails are configurable:
 Within delegated authority, Herald uses these observable defaults:
 
 - Reference codes are 3 digits and are not unique across all history; live pending duplicates are avoided when allocating.
-- Guest file input and browser recording use the same audio extension allowlist as authenticated uploads.
+- Guest file input and browser recording accept the same set of formats as authenticated uploads: any ffmpeg-decodable audio or video file. ffmpeg is hardened with `-protocol_whitelist file` (blocking network access and playlist/concat indirection) and `-vn -sn -dn` (audio stream only), and zero-duration or undecodable output is rejected.
 - Browser phone-PIN controls appear only when `HERALD_DIALIN_NUMBER` is configured, matching the visibility rule of authenticated phone recording.
 - Guest pages use the same server-rendered visual shell as Herald but render no authenticated navigation because `user` is absent.
 - Drop-box and request POST responses render confirmation pages rather than redirecting, preserving the unauthenticated flow without storing plaintext tokens in redirect targets.

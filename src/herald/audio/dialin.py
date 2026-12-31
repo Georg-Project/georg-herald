@@ -601,6 +601,12 @@ class DialInRecordingService:
         try:
             await asyncio.to_thread(staging.write_bytes, content)
             self._audio.transcode(staging, final)
+            # An all-silence capture trims to an unplayable header-only mp3;
+            # reject it like any other undecodable audio instead of saving it.
+            self._audio.check_decodable(final)
+        except Exception:
+            await asyncio.to_thread(final.unlink, missing_ok=True)
+            raise
         finally:
             await asyncio.to_thread(staging.unlink, missing_ok=True)
         # The session may have been cancelled concurrently while the download
