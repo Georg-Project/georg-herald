@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
+import re
+import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -99,9 +102,43 @@ from herald.ingestion.normalize import normalize_phone
 from herald.ingestion.pasted import extract_from_text
 from herald.providers.chms import RecipientCandidate
 from herald.providers.telephony import TelephonyProvider
+from herald.providers.telnyx import telnyx_error_detail
 from herald.security.crypto import SecretBox
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
+
+logger = logging.getLogger(__name__)
+
+_PHONE_LIKE = re.compile(r"\+\d{7,15}")
+
+
+def _redact_phones(text: str) -> str:
+    """Strip E.164-like number strings so provider errors never leak them."""
+    return _PHONE_LIKE.sub("[number]", text)
+
+
+def _test_call_provider_error(exc: httpx.HTTPStatusError, church: Any) -> str:
+    """Build a user-facing, phone-number-free message for a provider rejection."""
+    status = exc.response.status_code
+    detail = _redact_phones(telnyx_error_detail(exc))
+    suffix = f" {detail}" if detail else ""
+    if status == 401:
+        return (
+            "Telephony credentials were rejected (401). "
+            "An administrator needs to check the provider credentials under "
+            "Settings → Telephony & Caller ID."
+        )
+    if (
+        status == 403
+        and church is not None
+        and church.caller_id_attestation == CallerIdAttestation.UNKNOWN
+    ):
+        return (
+            f"Test call rejected by telephony provider (403{suffix}). "
+            "Your church Caller ID hasn't been verified yet — an administrator "
+            "needs to verify it under Settings → Telephony & Caller ID → Voice caller ID."
+        )
+    return f"Test call failed ({status}: {detail or 'provider error'})."
 
 
 class RedirectToLoginError(Exception):
@@ -1671,7 +1708,12 @@ def create_ui_router(
         user = current_user(request)
         if user is None:
             return redirect("/login")
-        return render_audio_page(request, user)
+        return render_audio_page(
+            request,
+            user,
+            flash=request.query_params.get("flash"),
+            error=request.query_params.get("error"),
+        )
 
     @router.post("/audio/dial-in/start")
     async def dialin_start(
@@ -2029,14 +2071,25 @@ def create_ui_router(
             return Response(status_code=403, content="invalid CSRF token")
         if not entitlement().can_send_blasts:
             return Response(status_code=403, content="entitlement suspended: read-only mode")
+        def audio_error(message: str) -> Response:
+            # Messages here are always free of raw phone numbers and secrets,
+            # so they are safe to carry in a redirect query string.
+            return redirect("/audio?error=" + urllib.parse.quote(message))
+
         with session_factory() as session:
             church = get_church(session)
             caller = decrypt_or_none(church.default_caller_id) if church else None
-            if caller is None:
-                caller = ""
             asset = session.get(AudioAsset, asset_id)
             if asset is None:
                 return Response(status_code=404)
+            if normalize_phone(to_number) is None:
+                return Response(status_code=422, content="invalid destination number")
+            if not caller:
+                return audio_error(
+                    "No Caller ID is configured yet. An administrator needs to set up "
+                    "and verify the church phone number under "
+                    "Settings → Telephony & Caller ID."
+                )
             try:
                 await orchestrator.send_test_message(
                     session,
@@ -2048,10 +2101,25 @@ def create_ui_router(
                 )
             except ValueError:
                 return Response(status_code=422, content="invalid destination number")
+            except httpx.HTTPStatusError as exc:
+                return audio_error(_test_call_provider_error(exc, church))
+            except RuntimeError:
+                return audio_error(
+                    "Test call failed: the telephony provider is not configured. "
+                    "Check Settings → Telephony & Caller ID."
+                )
+            except httpx.HTTPError:
+                return audio_error(
+                    "Test call failed: the telephony provider could not be reached. "
+                    "Check your network connection and try again."
+                )
+            except Exception:
+                logger.exception("test call failed with unexpected error")
+                return audio_error("Test call failed due to an unexpected error. Please try again.")
             if church is not None and church.first_test_call_sent_at is None:
                 church.first_test_call_sent_at = datetime.now(UTC)
                 session.commit()
-        return redirect("/audio")
+        return redirect("/audio?flash=" + urllib.parse.quote("Test call initiated."))
 
     # -- blasts --------------------------------------------------------------
 
