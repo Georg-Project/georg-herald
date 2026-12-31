@@ -106,8 +106,12 @@ def mock_transport() -> tuple[httpx.AsyncClient, list[httpx.Request]]:
             )
         if path.startswith("/v2/messaging_profiles/"):
             return httpx.Response(200, json={"data": []})
-        if path == "/v2/verifications/call":
-            return httpx.Response(200, json={"data": {"id": "ver-1"}})
+        if path == "/v2/verified_numbers" and request.method == "POST":
+            return httpx.Response(200, json={"data": {"phone_number": "+12025550141"}})
+        if path == "/v2/verified_numbers" and request.method == "GET":
+            return httpx.Response(
+                200, json={"data": [{"phone_number": "+12025550141"}]}
+            )
         if "/actions/verify" in path:
             return httpx.Response(200, json={"data": {}})
         return httpx.Response(404)
@@ -192,9 +196,9 @@ async def test_dnd_blocked_messages_empty_and_caller_id_flow() -> None:
     from datetime import UTC, datetime
 
     assert await provider.list_dnd_blocked_messages(datetime.now(UTC)) == []
-    with pytest.raises(Exception, match="not supported"):
-        await provider.initiate_caller_id_verification(PHONE1)
-    assert await provider.verify_caller_id_otp(PHONE1, "123456") is False
+    result = await provider.initiate_caller_id_verification(PHONE1)
+    assert result.verification_id == PHONE1
+    assert await provider.verify_caller_id_otp(PHONE1, "123456") is True
 
 
 @pytest.mark.asyncio
@@ -1119,3 +1123,388 @@ def test_alembic_0009_preserves_existing_plivo_installs(tmp_path: Path) -> None:
         assert rows["fresh-row"] == "telnyx"
     finally:
         conn.close()
+
+
+# -- one-click auto-configure -------------------------------------------------
+
+from herald.providers.telnyx import TelnyxAutoconfigureError  # noqa: E402
+
+
+def autoconfigure_transport(
+    *,
+    existing: bool = False,
+    with_did: bool = True,
+    fail_status: int | None = None,
+) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
+    """Mock Telnyx API for auto-configuration.
+
+    ``existing`` simulates a second run where same-named applications already
+    exist; ``fail_status`` fails every request with that status code.
+    """
+    requests: list[httpx.Request] = []
+
+    ovp_id = "ovp-1"
+    cc_id = "cc-app-1"
+    texml_id = "texml-app-1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if fail_status is not None:
+            return httpx.Response(fail_status, json={"errors": [{"detail": "x"}]})
+        path = request.url.path
+        method = request.method
+        if path == "/v2/outbound_voice_profiles":
+            if method == "GET":
+                rows = [{"id": ovp_id, "name": "Georg Herald Outbound"}] if existing else []
+                return httpx.Response(200, json={"data": rows})
+            return httpx.Response(200, json={"data": {"id": ovp_id}})
+        if path == f"/v2/outbound_voice_profiles/{ovp_id}":
+            return httpx.Response(200, json={"data": {"id": ovp_id}})
+        if path == "/v2/call_control_applications":
+            if method == "GET":
+                rows = (
+                    [{"id": cc_id, "friendly_name": "Georg Herald Voice"}] if existing else []
+                )
+                return httpx.Response(200, json={"data": rows})
+            return httpx.Response(200, json={"data": {"id": cc_id}})
+        if path == f"/v2/call_control_applications/{cc_id}":
+            return httpx.Response(200, json={"data": {"id": cc_id}})
+        if path == "/v2/texml_applications":
+            if method == "GET":
+                rows = (
+                    [{"id": texml_id, "friendly_name": "Georg Herald Dial-In"}]
+                    if existing
+                    else []
+                )
+                return httpx.Response(200, json={"data": rows})
+            return httpx.Response(200, json={"data": {"id": texml_id}})
+        if path == f"/v2/texml_applications/{texml_id}":
+            return httpx.Response(200, json={"data": {"id": texml_id}})
+        if path == "/v2/phone_numbers" and method == "GET":
+            rows = (
+                [{"id": "pn-1", "phone_number": "+12025550143"}] if with_did else []
+            )
+            return httpx.Response(200, json={"data": rows})
+        if path == "/v2/phone_numbers/pn-1/voice":
+            return httpx.Response(200, json={"data": {"id": "pn-1"}})
+        return httpx.Response(404)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), requests
+
+
+@pytest.mark.asyncio
+async def test_autoconfigure_creates_all_resources_and_binds_did() -> None:
+    client, requests = autoconfigure_transport()
+    provider = ByoTelnyxProvider("key", "", client=client)
+    result = await provider.autoconfigure(
+        "https://herald.example.org", dialin_number="+12025550143"
+    )
+    assert result.outbound_voice_profile_created is True
+    assert result.call_control_application_created is True
+    assert result.texml_application_created is True
+    assert result.call_control_application_id == "cc-app-1"
+    assert result.texml_application_id == "texml-app-1"
+    assert result.bound_did_masked is not None
+    assert "0143" not in result.bound_did_masked  # masked, never raw
+
+    posts = {
+        (r.method, r.url.path): json.loads(r.content)
+        for r in requests
+        if r.method in ("POST", "PATCH")
+    }
+    ovp = posts[("POST", "/v2/outbound_voice_profiles")]
+    assert ovp["whitelisted_destinations"] == ["US"]
+    assert ovp["enabled"] is True
+    cc = posts[("POST", "/v2/call_control_applications")]
+    assert cc["webhook_event_url"] == "https://herald.example.org/webhooks/telnyx/voice/events"
+    assert cc["webhook_api_version"] == "2"
+    assert cc["outbound"]["outbound_voice_profile_id"] == "ovp-1"
+    texml = posts[("POST", "/v2/texml_applications")]
+    assert texml["voice_url"] == (
+        "https://herald.example.org/webhooks/telnyx/voice/record/answer"
+    )
+    voice = posts[("PATCH", "/v2/phone_numbers/pn-1/voice")]
+    assert voice["connection_id"] == "texml-app-1"
+
+
+@pytest.mark.asyncio
+async def test_autoconfigure_idempotent_reuses_existing() -> None:
+    client, requests = autoconfigure_transport(existing=True)
+    provider = ByoTelnyxProvider("key", "", client=client)
+    result = await provider.autoconfigure("https://herald.example.org")
+    assert result.outbound_voice_profile_created is False
+    assert result.call_control_application_created is False
+    assert result.texml_application_created is False
+    # Existing resources are patched, never re-posted.
+    creates = [r for r in requests if r.method == "POST"]
+    assert creates == []
+    patches = {(r.method, r.url.path) for r in requests if r.method == "PATCH"}
+    assert ("PATCH", "/v2/call_control_applications/cc-app-1") in patches
+    assert ("PATCH", "/v2/texml_applications/texml-app-1") in patches
+
+
+@pytest.mark.asyncio
+async def test_autoconfigure_custom_wake_url_and_missing_did() -> None:
+    client, requests = autoconfigure_transport(with_did=False)
+    provider = ByoTelnyxProvider("key", "", client=client)
+    result = await provider.autoconfigure(
+        "https://herald.example.org",
+        dialin_number="+12025550199",
+        dialin_answer_url="https://lambda.example.org/telnyx/answer",
+    )
+    texml = next(
+        json.loads(r.content)
+        for r in requests
+        if r.method == "POST" and r.url.path == "/v2/texml_applications"
+    )
+    assert texml["voice_url"] == "https://lambda.example.org/telnyx/answer"
+    assert result.bound_did_masked is None
+    assert result.warnings  # clean warning that the DID is not on the account
+
+
+@pytest.mark.asyncio
+async def test_autoconfigure_surfaces_clean_error_on_401_and_422() -> None:
+    for status in (401, 422):
+        client, _requests = autoconfigure_transport(fail_status=status)
+        provider = ByoTelnyxProvider("key", "", client=client)
+        with pytest.raises(TelnyxAutoconfigureError) as excinfo:
+            await provider.autoconfigure("https://herald.example.org")
+        assert "key" not in str(excinfo.value) or "API key" in str(excinfo.value)
+        # Never leaks secret material or response bodies.
+        assert "detail" not in str(excinfo.value)
+
+
+# -- verified numbers API -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_verified_numbers_initiate_call_sms_and_extension() -> None:
+    client, requests = mock_transport()
+    provider = ByoTelnyxProvider("key", "conn-1", client=client)
+
+    result = await provider.initiate_caller_id_verification(PHONE1, "call")
+    assert result.verification_id == PHONE1
+    body = json.loads(requests[-1].content)
+    assert body["phone_number"] == PHONE1
+    assert body["verification_method"] == "call"
+    assert "extension" not in body
+
+    await provider.initiate_caller_id_verification(PHONE1, "sms", "102")
+    body = json.loads(requests[-1].content)
+    assert body["verification_method"] == "sms"
+    assert body["extension"] == "102"
+
+
+@pytest.mark.asyncio
+async def test_verify_caller_id_otp_true_on_2xx_false_on_422() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "actions/verify" in request.url.path:
+            code = json.loads(request.content)["verification_code"]
+            if code == "123456":
+                return httpx.Response(200, json={"data": {}})
+            return httpx.Response(422, json={"errors": []})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = ByoTelnyxProvider("key", "conn-1", client=client)
+    assert await provider.verify_caller_id_otp(PHONE1, "123456") is True
+    assert await provider.verify_caller_id_otp(PHONE1, "000000") is False
+
+
+@pytest.mark.asyncio
+async def test_verify_caller_id_otp_url_quotes_verification_id() -> None:
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.raw_path)
+        return httpx.Response(200, json={"data": {}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = ByoTelnyxProvider("key", "conn-1", client=client)
+    assert await provider.verify_caller_id_otp(PHONE1, "123456") is True
+    assert seen == [b"/v2/verified_numbers/%2B12025550141/actions/verify"]
+
+
+@pytest.mark.asyncio
+async def test_list_verified_numbers() -> None:
+    client, _requests = mock_transport()
+    provider = ByoTelnyxProvider("key", "conn-1", client=client)
+    numbers = await provider.list_verified_numbers()
+    assert numbers == ["+12025550141"]
+
+
+# -- settings UI: auto-configure + caller-ID verify routes --------------------
+
+
+def seed_telnyx_church(factory, secret: str, *, with_api_key: bool = True) -> None:
+    box = SecretBox(secret)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        if with_api_key:
+            church.telnyx_api_key_enc = box.encrypt("telnyx-api-key-test")
+        session.commit()
+
+
+def test_autoconfigure_route_requires_auth_and_csrf(tmp_path: Path) -> None:
+    _settings, _app, client, factory = make_ivr_app(tmp_path)
+    response = client.post("/settings/telnyx/autoconfigure", data={})
+    assert response.status_code in (303, 403)
+    login_admin(client)
+    response = client.post("/settings/telnyx/autoconfigure", data={"csrf_token": "bad"})
+    assert response.status_code == 403
+
+
+def test_autoconfigure_route_fails_cleanly_without_api_key(tmp_path: Path) -> None:
+    _settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    # Remove the seeded API key so the route must refuse before any network I/O.
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.telnyx_api_key_enc = None
+        session.commit()
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client)},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Save your Telnyx API key first" in response.text
+
+
+def test_autoconfigure_route_saves_connection_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+
+    real_client_cls = httpx.AsyncClient
+    autoconf_client, _requests = autoconfigure_transport(existing=False)
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return autoconf_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "autoconfigure_did": "+12025550143"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Telnyx configured" in response.text
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_connection_id == "cc-app-1"
+
+
+def test_autoconfigure_route_error_does_not_leak_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    seed_telnyx_church(factory, settings.secret_key)
+
+    real_client_cls = httpx.AsyncClient
+    failing_client, _requests = autoconfigure_transport(fail_status=401)
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return failing_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client)},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "auto-configure failed" in response.text
+    assert "telnyx-api-key-test" not in response.text
+
+
+def test_settings_caller_id_verify_start_and_confirm(tmp_path: Path) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    token = csrf(client)
+
+    # Step 1: start verification with method + DTMF extension.
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "initiate_caller_id",
+            "verify_number": PHONE1,
+            "verify_method": "call",
+            "verify_extension": "102",
+        },
+    )
+    assert response.status_code == 303
+    cookie = client.cookies.get("herald_cid_verification")
+    assert cookie
+
+    # Step 2: confirm OTP — the mock provider accepts any non-empty pair.
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "verify_caller_id",
+            "verify_otp": "123456",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.default_caller_id is not None
+        assert box.decrypt(church.default_caller_id) == PHONE1
+
+
+def test_settings_caller_id_verify_rejects_bad_otp(tmp_path: Path) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    token = csrf(client)
+    client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "initiate_caller_id",
+            "verify_number": PHONE1,
+        },
+    )
+    # Empty OTP never verifies.
+    client.post(
+        "/settings",
+        data={
+            "csrf_token": token,
+            "action": "verify_caller_id",
+            "verify_otp": "",
+        },
+    )
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.default_caller_id is None
+
+
+def test_settings_caller_id_verify_requires_csrf(tmp_path: Path) -> None:
+    _settings, _app, client, _factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": "wrong",
+            "action": "initiate_caller_id",
+            "verify_number": PHONE1,
+        },
+    )
+    assert response.status_code == 403

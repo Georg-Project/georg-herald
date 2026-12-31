@@ -69,6 +69,17 @@
   <input type="text" readonly value="{{ telnyx_voice_events_url }}" onclick="this.select()" aria-label="Telnyx Call Control webhook URL" class="webhook-url">
   <label>TeXML dial-in answer URL — paste this into your Telnyx TeXML application</label>
   <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
+  <h3>One-click auto-configure</h3>
+  <p class="muted">Creates (or updates) the Outbound Voice Profile, Call Control application, and TeXML dial-in application on your Telnyx account, points their webhooks at this installation, saves the connection ID automatically, and binds your dial-in number when it exists on the account. Safe to run repeatedly.</p>
+  <div class="row">
+    <div><label>Dial-in number to bind (E.164, optional)</label>
+    <input type="tel" name="autoconfigure_did" placeholder="+1XXXXXXXXXX"></div>
+    <div><label>Custom TeXML wake URL (optional)</label>
+    <input type="url" name="autoconfigure_answer_url" placeholder="{{ telnyx_dialin_answer_url }}"></div>
+  </div>
+  <div class="actions">
+    <button type="submit" formaction="/settings/telnyx/autoconfigure" class="secondary">Auto-configure Telnyx account</button>
+  </div>
 </div>
 {% if telephony_provider == 'plivo' %}
 <div class="card" id="plivo">
@@ -86,20 +97,35 @@
   <input type="tel" name="default_caller_id" placeholder="+1XXXXXXXXXX" value="">
   <p class="muted">Attestation A: use a Plivo-owned DID you control. Attestation B: verify an external number you own via Plivo's Verified Caller ID OTP flow. Leave blank to keep the current number.</p>
   {% if caller_id_masked %}<p>Current caller ID: <strong>{{ caller_id_masked }}</strong> ({{ attestation }})</p>{% endif %}
+  <h3>Verify church office number</h3>
+  <p class="muted">Step 1: enter the number, choose how Telnyx should reach it, and send the verification code. Step 2: enter the code you receive and confirm — the number becomes your caller ID automatically. If your office phone rings through a phone tree, enter the DTMF extension Telnyx should dial.</p>
   <div class="row">
     <div>
-      <label>Start OTP verification for a number</label>
+      <label>Number to verify (E.164)</label>
       <input type="tel" name="verify_number" placeholder="+1XXXXXXXXXX">
     </div>
     <div>
-      <label>OTP code</label>
+      <label>Verification method</label>
+      <select name="verify_method">
+        <option value="call" selected>Call</option>
+        <option value="sms">SMS</option>
+      </select>
+    </div>
+  </div>
+  <div class="row">
+    <div>
+      <label>DTMF extension (optional)</label>
+      <input type="text" name="verify_extension" placeholder="e.g. 102">
+    </div>
+    <div>
+      <label>Verification code</label>
       <input type="text" name="verify_otp" placeholder="123456">
     </div>
   </div>
-  {% if verification_id %}<input type="hidden" name="verification_id" value="{{ verification_id }}"><p class="muted">Verification in progress — enter the OTP you received.</p>{% endif %}
+  {% if verification_id %}<input type="hidden" name="verification_id" value="{{ verification_id }}"><p class="muted">Verification in progress — enter the code you received.</p>{% endif %}
   <div class="actions">
-    <button type="submit" name="action" value="initiate_caller_id" class="secondary">Initiate verification</button>
-    <button type="submit" name="action" value="verify_caller_id" class="secondary">Verify OTP</button>
+    <button type="submit" name="action" value="initiate_caller_id" class="secondary">Send verification code</button>
+    <button type="submit" name="action" value="verify_caller_id" class="secondary">Confirm &amp; set as Caller ID</button>
   </div>
 </div>
 {% if sms_enabled %}

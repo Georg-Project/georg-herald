@@ -695,6 +695,8 @@ def create_ui_router(
         sms_from_number: Annotated[str, Form()] = "",
         verify_number: Annotated[str, Form()] = "",
         verify_otp: Annotated[str, Form()] = "",
+        verify_method: Annotated[str, Form()] = "call",
+        verify_extension: Annotated[str, Form()] = "",
         verification_id: Annotated[str, Form()] = "",
         oidc_provider: Annotated[str, Form()] = "disabled",
         oidc_issuer: Annotated[str, Form()] = "",
@@ -746,8 +748,13 @@ def create_ui_router(
                 number = normalize_phone(verify_number) if verify_number else None
                 if number is None:
                     return redirect("/settings")
+                method = verify_method.strip().lower() if verify_method.strip() else "call"
+                if method not in ("call", "sms"):
+                    method = "call"
                 try:
-                    result = await telephony.initiate_caller_id_verification(number)
+                    result = await telephony.initiate_caller_id_verification(
+                        number, method, verify_extension.strip() or None
+                    )
                 except Exception:
                     return redirect("/settings")
                 resp = redirect("/settings")
@@ -928,6 +935,86 @@ def create_ui_router(
                 church.oidc_client_secret_enc = None
             session.commit()
         return redirect("/settings")
+
+    @router.post("/settings/telnyx/autoconfigure")
+    async def telnyx_autoconfigure(
+        request: Request,
+        csrf_token: Annotated[str, Form()] = "",
+        autoconfigure_did: Annotated[str, Form()] = "",
+        autoconfigure_answer_url: Annotated[str, Form()] = "",
+    ) -> Response:
+        try:
+            require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        try:
+            verify_csrf_or_403(request, csrf_token)
+        except PermissionError:
+            return Response(status_code=403, content="invalid CSRF token")
+        if not entitlement().can_mutate_settings:
+            return Response(status_code=403, content="entitlement suspended: read-only mode")
+
+        import urllib.parse
+
+        def flash_redirect(message: str) -> Response:
+            return redirect(f"/settings?flash={urllib.parse.quote(message)}")
+
+        from herald.providers.telnyx import (
+            ByoTelnyxProvider,
+            TelnyxAutoconfigureError,
+        )
+
+        with session_factory() as session:
+            church = get_church(session)
+            api_key: str | None = None
+            if church is not None and church.telnyx_api_key_enc:
+                try:
+                    api_key = box.decrypt(church.telnyx_api_key_enc)
+                except Exception:
+                    api_key = None
+            if not api_key:
+                return flash_redirect(
+                    "Save your Telnyx API key first, then run auto-configure."
+                )
+            did = normalize_phone(autoconfigure_did) if autoconfigure_did.strip() else None
+            if did is None and settings.dialin_number:
+                did = normalize_phone(settings.dialin_number)
+            answer_url = autoconfigure_answer_url.strip() or None
+            if answer_url is not None and not answer_url.startswith(("https://", "http://")):
+                return flash_redirect("Custom wake URL must start with https:// or http://")
+            provider = ByoTelnyxProvider(
+                api_key, (church.telnyx_connection_id or "") if church is not None else ""
+            )
+            try:
+                result = await provider.autoconfigure(
+                    settings.base_url,
+                    dialin_number=did,
+                    dialin_answer_url=answer_url,
+                )
+            except TelnyxAutoconfigureError as exc:
+                return flash_redirect(f"Telnyx auto-configure failed: {exc}")
+            except Exception:
+                return flash_redirect(
+                    "Telnyx auto-configure failed: could not reach the Telnyx API."
+                )
+            finally:
+                await provider.aclose()
+            if church is not None:
+                church.telnyx_connection_id = result.call_control_application_id
+                session.commit()
+        verb_cc = "created" if result.call_control_application_created else "updated"
+        verb_texml = "created" if result.texml_application_created else "updated"
+        message = (
+            f"Telnyx configured: Call Control app {verb_cc} and saved as the "
+            f"connection ID; TeXML dial-in app {verb_texml}."
+        )
+        if result.bound_did_masked:
+            message += f" Dial-in number {result.bound_did_masked} bound to the TeXML app."
+        for warning in result.warnings:
+            message += f" {warning}"
+        return flash_redirect(message)
 
     # -- unauthenticated guest recording pages (ADR 0005) ---------------------
 

@@ -13,8 +13,11 @@ import base64
 import contextlib
 import json
 import time
+import urllib.parse
 import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -37,6 +40,36 @@ TELNYX_SIGNATURE_TOLERANCE_SECONDS = 300
 
 class TelnyxUnsupportedError(RuntimeError):
     """Raised when a TelephonyProvider capability has no Telnyx equivalent."""
+
+
+class TelnyxAutoconfigureError(RuntimeError):
+    """Raised when one-click Telnyx auto-configuration fails.
+
+    The message is safe to surface in the Settings UI: it never embeds the
+    API key, response bodies, or phone numbers.
+    """
+
+
+@dataclass(frozen=True)
+class TelnyxAutoconfigureResult:
+    """Summary of a one-click Telnyx auto-configuration run."""
+
+    outbound_voice_profile_id: str
+    outbound_voice_profile_created: bool
+    call_control_application_id: str
+    call_control_application_created: bool
+    texml_application_id: str
+    texml_application_created: bool
+    bound_did_masked: str | None = None
+    warnings: tuple[str, ...] = field(default=())
+
+
+def mask_e164(phone: str) -> str:
+    """Mask an E.164 number for display, never exposing more than prefix+last2."""
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) <= 4:
+        return "***"
+    return f"+{digits[:2]}…{digits[-2:]}"
 
 
 class ByoTelnyxProvider:
@@ -73,6 +106,176 @@ class ByoTelnyxProvider:
 
     def _url(self, path: str) -> str:
         return f"{TELNYX_API_BASE}/{path.lstrip('/')}"
+
+    # -- one-click auto-configuration ----------------------------------------
+
+    async def _config_request(
+        self, method: str, path: str, json_body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        kwargs: dict[str, Any] = {"json": json_body} if json_body is not None else {}
+        response = await self._client.request(method, self._url(path), **kwargs)
+        if response.status_code in (401, 403):
+            raise TelnyxAutoconfigureError(
+                "Telnyx rejected the API key (authentication failed). "
+                "Check that the key is correct and active."
+            )
+        if response.status_code >= 400:
+            raise TelnyxAutoconfigureError(
+                f"Telnyx API error (HTTP {response.status_code}) while configuring "
+                f"{path.split('/')[-1].replace('_', ' ')}. Check the Telnyx portal."
+            )
+        return response
+
+    async def _find_or_create_application(
+        self,
+        collection: str,
+        name: str,
+        create_payload: dict[str, Any],
+        update_payload: dict[str, Any],
+    ) -> tuple[str, bool]:
+        """Idempotently find by exact name or create, then patch to the desired state."""
+        listing = await self._config_request("GET", collection)
+        rows = listing.json().get("data") or []
+        existing_id = ""
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and str(row.get("friendly_name") or "") == name:
+                existing_id = str(row.get("id") or "")
+                break
+        if not existing_id:
+            created = await self._config_request("POST", collection, create_payload)
+            data = created.json().get("data") or {}
+            existing_id = str(data.get("id") or "")
+            if not existing_id:
+                raise TelnyxAutoconfigureError(
+                    f"Telnyx did not return an id when creating '{name}'."
+                )
+            return existing_id, True
+        await self._config_request("PATCH", f"{collection}/{existing_id}", update_payload)
+        return existing_id, False
+
+    async def autoconfigure(
+        self,
+        base_url: str,
+        *,
+        dialin_number: str | None = None,
+        dialin_answer_url: str | None = None,
+    ) -> TelnyxAutoconfigureResult:
+        """One-click Telnyx account setup: outbound voice profile, Call Control
+        application, TeXML application, and optional inbound DID binding.
+
+        Idempotent: repeated runs reuse same-named applications and patch them
+        to the desired webhook configuration rather than creating duplicates.
+        """
+        base = base_url.rstrip("/")
+        warnings: list[str] = []
+
+        ovp_payload = {
+            "name": "Georg Herald Outbound",
+            "whitelisted_destinations": ["US"],
+            "enabled": True,
+        }
+        # Outbound voice profiles use ``name`` (not ``friendly_name``).
+        listing = await self._config_request("GET", "outbound_voice_profiles")
+        rows = listing.json().get("data") or []
+        ovp_id = ""
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and str(row.get("name") or "") == "Georg Herald Outbound":
+                ovp_id = str(row.get("id") or "")
+                break
+        ovp_created = False
+        if not ovp_id:
+            created = await self._config_request("POST", "outbound_voice_profiles", ovp_payload)
+            ovp_id = str((created.json().get("data") or {}).get("id") or "")
+            if not ovp_id:
+                raise TelnyxAutoconfigureError(
+                    "Telnyx did not return an id when creating the outbound voice profile."
+                )
+            ovp_created = True
+        else:
+            await self._config_request(
+                "PATCH", f"outbound_voice_profiles/{ovp_id}", ovp_payload
+            )
+
+        webhook_event_url = f"{base}/webhooks/telnyx/voice/events"
+        cc_payload = {
+            "friendly_name": "Georg Herald Voice",
+            "webhook_event_url": webhook_event_url,
+            "webhook_api_version": "2",
+            "outbound": {"outbound_voice_profile_id": ovp_id},
+        }
+        cc_id, cc_created = await self._find_or_create_application(
+            "call_control_applications", "Georg Herald Voice", cc_payload, cc_payload
+        )
+
+        answer_url = dialin_answer_url or f"{base}/webhooks/telnyx/voice/record/answer"
+        texml_payload = {
+            "friendly_name": "Georg Herald Dial-In",
+            "voice_url": answer_url,
+        }
+        texml_id, texml_created = await self._find_or_create_application(
+            "texml_applications", "Georg Herald Dial-In", texml_payload, texml_payload
+        )
+
+        bound_did_masked: str | None = None
+        if dialin_number:
+            bound_did_masked = await self._bind_did(dialin_number, texml_id, warnings)
+
+        return TelnyxAutoconfigureResult(
+            outbound_voice_profile_id=ovp_id,
+            outbound_voice_profile_created=ovp_created,
+            call_control_application_id=cc_id,
+            call_control_application_created=cc_created,
+            texml_application_id=texml_id,
+            texml_application_created=texml_created,
+            bound_did_masked=bound_did_masked,
+            warnings=tuple(warnings),
+        )
+
+    async def _bind_did(
+        self, dialin_number: str, texml_app_id: str, warnings: list[str]
+    ) -> str | None:
+        """Bind a DID on the Telnyx account to the TeXML application.
+
+        Returns the masked DID when bound, or None (with a warning) when the
+        number is not present on the account.
+        """
+        normalized = dialin_number if dialin_number.startswith("+") else f"+{dialin_number}"
+        listing = await self._config_request(
+            "GET", f"phone_numbers?filter[phone_number]={urllib.parse.quote(normalized)}"
+        )
+        rows = listing.json().get("data") or []
+        phone_id = ""
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict):
+                row_number = str(row.get("phone_number") or "")
+                if row_number.lstrip("+") == normalized.lstrip("+"):
+                    phone_id = str(row.get("id") or "")
+                    break
+        if not phone_id:
+            warnings.append(
+                "The dial-in number was not found on this Telnyx account; "
+                "bind it to the TeXML application manually in the Telnyx portal."
+            )
+            return None
+        await self._config_request(
+            "PATCH", f"phone_numbers/{phone_id}/voice", {"connection_id": texml_app_id}
+        )
+        return mask_e164(normalized)
+
+    # -- verified caller ID (Telnyx Verified Numbers) -------------------------
+
+    async def list_verified_numbers(self) -> list[str]:
+        """E.164 numbers verified on this Telnyx account for caller-ID use."""
+        response = await self._client.get(self._url("verified_numbers"))
+        response.raise_for_status()
+        rows = response.json().get("data") or []
+        numbers: list[str] = []
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict):
+                number = str(row.get("phone_number") or "")
+                if number:
+                    numbers.append(number)
+        return numbers
 
     async def start_mpc_call(
         self,
@@ -209,19 +412,31 @@ class ByoTelnyxProvider:
         return []
 
     async def initiate_caller_id_verification(
-        self, phone_e164: str, channel: str = "call"
+        self, phone_e164: str, method: str = "call", extension: str | None = None
     ) -> CallerIdVerificationResult:
-        """Honest unsupported default (ADR 0006): Telnyx's Verify API verifies
-        contacts for outbound traffic through a verify profile, not external
-        caller IDs for a church's existing number, so there is no clean
-        equivalent to Plivo's Verified Caller ID OTP flow. Churches on Telnyx
-        use a Telnyx-owned DID instead."""
-        raise TelnyxUnsupportedError(
-            "caller-ID OTP verification is not supported for Telnyx; use a Telnyx-owned DID"
-        )
+        """Start Telnyx Verified Numbers OTP verification for an external caller ID.
+
+        ``method`` is ``call`` or ``sms``; ``extension`` is an optional DTMF
+        extension dialed after the call connects, supporting church office
+        phone trees. The verification id for Telnyx is the phone number itself.
+        """
+        payload: dict[str, str] = {
+            "phone_number": phone_e164,
+            "verification_method": method,
+        }
+        if extension:
+            payload["extension"] = extension
+        response = await self._client.post(self._url("verified_numbers"), json=payload)
+        response.raise_for_status()
+        return CallerIdVerificationResult(verification_id=phone_e164)
 
     async def verify_caller_id_otp(self, verification_id: str, otp: str) -> bool:
-        return False
+        quoted = urllib.parse.quote(verification_id, safe="")
+        response = await self._client.post(
+            self._url(f"verified_numbers/{quoted}/actions/verify"),
+            json={"verification_code": otp},
+        )
+        return response.status_code < 400
 
     async def check_10dlc_readiness(self, from_number: str) -> TenDlcReadiness:
         """Best-effort Telnyx 10DLC readiness: number presence plus messaging
