@@ -988,6 +988,7 @@ def create_ui_router(
                 or sms_from_number.strip()
                 or manual_dialin_number.strip()
                 or telnyx_public_key.strip()
+                or did_choice.strip()
                 or (
                     verify_number.strip()
                     and (existing_caller is None or submitted_verify_number != existing_caller)
@@ -1314,10 +1315,11 @@ def create_ui_router(
             church.telnyx_connection_id = result.call_control_application_id
             # If the church phone number is already verified on the Telnyx
             # account, the OTP step is unnecessary — mark it verified now.
+            check_number = caller or decrypt_or_none(church.default_caller_id)
             if (
-                caller
+                check_number
                 and church.caller_id_attestation == CallerIdAttestation.UNKNOWN
-                and await provider.is_number_verified(caller)
+                and await provider.is_number_verified(check_number)
             ):
                 church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
             session.commit()

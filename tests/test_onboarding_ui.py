@@ -534,3 +534,72 @@ def test_caller_only_change_skips_reprovisioning(
         assert church.telnyx_connection_id == "conn-manual"
         # The new number is not on the account's Verified Numbers list.
         assert church.caller_id_attestation == CallerIdAttestation.UNKNOWN
+
+
+def test_key_rotation_reverifies_saved_number_when_listed(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rotating the key with the phone field blank still re-checks the saved
+    church number: when the new account already lists it as verified, the
+    church stays verified and the app never locks."""
+    settings, _a, client, _t, factory = env
+    configure_church(factory, verified=True)
+    login_admin(client)
+    real_client_cls = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v2/verified_numbers" and request.method == "GET":
+            return httpx.Response(200, json={"data": [{"phone_number": CALLER}]})
+        if path == "/v2/outbound_voice_profiles":
+            if request.method == "GET":
+                return httpx.Response(
+                    200, json={"data": [{"id": "ovp-1", "name": "Georg Herald Outbound"}]}
+                )
+            return httpx.Response(200, json={"data": {"id": "ovp-1"}})
+        if path == "/v2/call_control_applications":
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "cc-app-1", "application_name": "Georg Herald Voice"}]},
+                )
+            return httpx.Response(200, json={"data": {"id": "cc-app-1"}})
+        if path == "/v2/texml_applications":
+            if request.method == "GET":
+                return httpx.Response(
+                    200, json={"data": [{"id": "texml-1", "friendly_name": "Georg Herald Dial-In"}]}
+                )
+            return httpx.Response(200, json={"data": {"id": "texml-1"}})
+        if path == "/v2/phone_numbers" and request.method == "GET":
+            return httpx.Response(
+                    200, json={"data": [{"id": "pn-1", "phone_number": "+12025550143"}]}
+                )
+        if path == "/v2/phone_numbers/pn-1":
+            return httpx.Response(200, json={"data": {"id": "pn-1"}})
+        if path == "/v2/public_key":
+            return httpx.Response(200, json={"data": {"public": "pk"}})
+        return httpx.Response(200, json={"data": {}})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return mock_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "tab": "telephony",
+            "telnyx_api_key": "rotated-key",
+            "did_choice": "+12025550143",
+        },
+    )
+    assert response.status_code == 303
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
