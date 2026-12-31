@@ -883,3 +883,22 @@ def test_blast_detail_unauthenticated_no_leak(env) -> None:
     assert response.status_code == 303
     assert response.headers["location"] == "/login"
     assert PHONE1 not in response.text
+
+
+def test_blast_detail_hides_numbers_past_retention_deadline(env) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    _settings, _app, client, _t, factory = env
+    blast_id = _seed_blast_with_recipients(factory)
+    with factory() as session:
+        blast = session.get(Blast, blast_id)
+        blast.purge_recipients_after = datetime.now(UTC) - timedelta(hours=1)
+        session.commit()
+    login_admin(client)
+    page = client.get(f"/blasts/{blast_id}")
+    assert page.status_code == 200
+    # Retention deadline passed but the hourly purge has not run yet: numbers
+    # must not render even though the ciphertext rows still exist.
+    assert PHONE1 not in page.text
+    assert PHONE2 not in page.text
+    assert "(purged)" in page.text

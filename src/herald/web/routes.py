@@ -91,6 +91,7 @@ from herald.db.models import (
     Sms10DlcStatus,
     User,
     UserRole,
+    utc_now,
 )
 from herald.dnc.service import DncService
 from herald.ingestion.csv_import import GenericCsvProvider, PhoneFilterMode, RealmCsvProvider
@@ -2348,8 +2349,12 @@ def create_ui_router(
             recipients = list(session.execute(recipient_query).scalars().all())
             recipient_rows = []
             any_purged = False
+            purge_after = blast.purge_recipients_after
+            if purge_after is not None and purge_after.tzinfo is None:
+                purge_after = purge_after.replace(tzinfo=UTC)
+            pii_expired = purge_after is not None and purge_after <= utc_now()
             for recipient in recipients:
-                if recipient.phone_e164_enc == b"":
+                if recipient.phone_e164_enc == b"" or pii_expired:
                     phone_display = "(purged)"
                     any_purged = True
                 else:
