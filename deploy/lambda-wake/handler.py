@@ -60,6 +60,19 @@ def _herald_base_url() -> str:
     return os.environ.get("HERALD_BASE_URL", "").rstrip("/")
 
 
+def _herald_origin_url() -> str:
+    """Direct EC2 origin URL used for health probes.
+
+    When CloudFront fronts ``HERALD_BASE_URL`` with ``CustomErrorResponses``
+    pointing at ``/_georg_wake``, probing ``HERALD_BASE_URL/healthz`` would loop
+    back into the wake Lambda itself. ``HERALD_ORIGIN_URL`` (the ephemeral-IP
+    origin record, e.g. ``https://origin-herald.example.org``) bypasses
+    CloudFront; it falls back to ``HERALD_BASE_URL`` when unset.
+    """
+    origin = os.environ.get("HERALD_ORIGIN_URL", "").rstrip("/")
+    return origin or _herald_base_url()
+
+
 def _instance_id() -> str:
     return os.environ.get("EC2_INSTANCE_ID", "")
 
@@ -104,7 +117,7 @@ def _xml_response(root: ET.Element, status_code: int = 200) -> Response:
 
 
 def _probe_healthz() -> bool:
-    base_url = _herald_base_url()
+    base_url = _herald_origin_url()
     if not base_url:
         return False
     timeout = _env_int("WAKE_HEALTHZ_TIMEOUT_SECONDS", DEFAULT_HEALTHZ_TIMEOUT_SECONDS)
@@ -488,8 +501,47 @@ def _telnyx_response(event: Event, query: dict[str, list[str]]) -> Response:
     return _xml_response(root)
 
 
+GEORG_WAKE_PATH = "/_georg_wake"
+
+
+def _georg_wake_html() -> str:
+    """Zero-JS wake page served through CloudFront CustomErrorResponses.
+
+    CloudFront serves this body for the *original* browser URL on a 502/503/504
+    origin error, so the ``meta refresh`` reloads exactly the page the visitor
+    asked for. No JavaScript means it survives a strict Content-Security-Policy.
+    """
+    return """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="5">
+  <title>Starting Georg Herald</title>
+</head>
+<body>
+  <p>Starting Georg Herald; this takes about a minute.</p>
+</body>
+</html>"""
+
+
+def _georg_wake_response(query: dict[str, list[str]]) -> Response:
+    _ready, state = _instance_status()
+    if state == "stopped":
+        _start_instance()
+    status_code = 200 if _first_query_value(query, "status") else 503
+    return _response(
+        status_code,
+        _georg_wake_html(),
+        "text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def lambda_handler(event: Event, context: Any) -> Response:  # noqa: ARG001
     query = _query(event)
+    if _path(event).startswith(GEORG_WAKE_PATH):
+        return _georg_wake_response(query)
     is_plivo = _method(event) == "POST" and (
         _path(event) == "/plivo/answer" or _first_query_value(query, "mode") == "plivo"
     )

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Publish Herald origin ephemeral IPv4 to Route 53 (DEC-006)
+Documentation=../docs/runbooks/self-hosting.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/herald-boot-dns
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

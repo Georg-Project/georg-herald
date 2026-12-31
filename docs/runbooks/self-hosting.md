@@ -230,6 +230,7 @@ Runtime configuration is environment-based:
 |---|---|---|
 | `EC2_INSTANCE_ID` | EC2 instance to inspect and start | required |
 | `HERALD_BASE_URL` | Public Herald HTTPS base URL, without a trailing slash | required |
+| `HERALD_ORIGIN_URL` | Direct EC2 origin HTTPS base URL probed for `/healthz` (avoids the CloudFront `/_georg_wake` failover loop); falls back to `HERALD_BASE_URL` | unset |
 | `PLIVO_AUTH_TOKEN` | Optional token enabling fail-closed Plivo V3 signature verification | unset |
 | `TELNYX_PUBLIC_KEY` | Optional base64 Telnyx Ed25519 public key enabling fail-closed TeXML webhook verification (requires bundling `cryptography` into the deployment zip; skipped when unavailable) | unset |
 | `WAKE_HEALTHZ_TIMEOUT_SECONDS` | `/healthz` probe timeout | `3` |
@@ -237,7 +238,42 @@ Runtime configuration is environment-based:
 
 For web access, send users to the Function URL with an optional relative `next` path, for example `?next=/drop/example`. The endpoint refuses absolute or protocol-relative redirect targets. For a BYO Plivo DID, configure the answer URL as the stack's `PlivoAnswerUrl` output (`<function-url>/plivo/answer`) with the `POST` method. For a BYO Telnyx TeXML application, configure the voice URL as the stack's `TelnyxAnswerUrl` output (`<function-url>/telnyx/answer`) with the `POST` method; while booting, callers hear a TeXML `<Say>` hold message with `<Pause>` retries identical in shape to the Plivo flow. While the host boots, the caller hears a short hold message and is redirected through bounded retry attempts; after repeated failures they are asked to hang up and try again later. Note the Lambda Python 3.12 runtime does not include `cryptography`: Telnyx signature verification in Lambda requires bundling that package into the deployment zip, and is skipped (documented in [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md)) when it is absent — Herald itself always verifies fail-closed.
 
-A stopped EC2 instance does not keep its public IPv4 address. An Elastic IP preserves it but costs about $3.65/month even while stopped at current AWS pricing, partially offsetting the savings. Prefer either a free Cloudflare Tunnel (`cloudflared`) started on boot or a boot-time dynamic DNS update, then set `HERALD_BASE_URL` to that stable public HTTPS name.
+A stopped EC2 instance does not keep its public IPv4 address. An Elastic IP preserves it but costs about $3.65/month even while stopped at current AWS pricing, partially offsetting the savings. Prefer either a free Cloudflare Tunnel (`cloudflared`) started on boot or the DEC-006 boot-time dynamic DNS update below, then set `HERALD_BASE_URL` to that stable public HTTPS name.
+
+### DEC-006 CloudFront failover and ephemeral-IP origin DNS
+
+The Georg-wide DEC-006 standard removes the idle Elastic IP entirely while giving browsers a zero-JS wake page and keeping Telnyx/Plivo wake webhooks on stable public URLs. It has three cooperating pieces, all shipped in this repository:
+
+1. **CloudFront browser failover** (optional `EnableCloudFront` resources in `deploy/lambda-wake/template.yaml`). When you pass `PublicHostname`, `OriginHostname`, and `AcmCertificateArn` (a us-east-1 ACM certificate covering `PublicHostname`), the stack creates a distribution whose *default* behavior proxies the EC2 origin with the managed `CachingDisabled` cache policy and `AllViewerExceptHostHeader` origin request policy — Caddy on the instance terminates TLS for `OriginHostname`, so the viewer Host header is deliberately not forwarded. `CustomErrorResponses` maps origin `502`/`503`/`504` to `/_georg_wake` with `ResponseCode: 503` and `ErrorCachingMinTTL: 0`: while the instance is stopped or booting, browsers receive the wake page at the exact URL they requested, and its `<meta http-equiv="refresh" content="5">` reloads that same URL until Herald answers — no JavaScript, so a strict Content-Security-Policy is unaffected. Dedicated cache behaviors route `/_georg_wake*` (`GET`/`HEAD`), `/telnyx/answer*`, and `/plivo/answer*` (all methods, including the `POST` the telephony providers use) directly to the wake Lambda Function URL.
+2. **The reserved `/_georg_wake` path.** The wake Lambda serves it as a `503` `Cache-Control: no-store` HTML page ("Starting Georg Herald; this takes about a minute."), starting the EC2 instance when it is stopped. `/_georg_wake?status=1` returns the same page with a `200` for manual checks. The existing direct Function URL behavior (`/`, `?next=...`, `?status=1` JSON, `/plivo/answer`, `/telnyx/answer`) is unchanged for backward compatibility.
+3. **Ephemeral-IP origin DNS** (`deploy/herald-boot-dns.sh` + `deploy/herald-boot-dns.service`). On every boot the instance reads its current public IPv4 over IMDSv2 and `UPSERT`s a TTL-60 Route 53 `A` record for the origin hostname (for example `origin-herald.example.org`) in the delegated zone — zero per-app NS delegations are required beyond the zone itself. Configure it in `/etc/default/herald-boot-dns`:
+
+```bash
+HERALD_ROUTE53_ZONE_ID=Z0123456789ABCDEFGHIJ
+HERALD_ORIGIN_HOSTNAME=origin-herald.example.org
+```
+
+Install with:
+
+```bash
+sudo install -m 0755 deploy/herald-boot-dns.sh /usr/local/sbin/herald-boot-dns
+sudo install -m 0644 deploy/herald-boot-dns.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now herald-boot-dns.service
+```
+
+The instance IAM role needs only the least-privilege policy in `deploy/boot-dns-iam-policy.json`: `route53:ChangeResourceRecordSets` on the single hosted zone, conditioned with `ForAllValues:StringEquals` on `route53:ChangeResourceRecordSetsNormalizedRecordNames` (the one origin record) and `route53:ChangeResourceRecordSetsRecordTypes` (`A`), plus read-only `route53:GetChange`.
+
+**Critical anti-loop wiring:** when CloudFront fronts `HERALD_BASE_URL`, the Lambda must probe the origin directly or its `/healthz` probe would hit CloudFront, receive the `/_georg_wake` failover page, and never observe readiness. Pass `HeraldOriginUrl=https://origin-herald.example.org` at deploy time (the `HERALD_ORIGIN_URL` environment variable); it falls back to `HERALD_BASE_URL` when unset, so direct Function URL deployments need nothing new. Telnyx/Plivo answer-redirects still point at `HERALD_BASE_URL` — once `/healthz` is `200`, `/telnyx/answer` returns `<Redirect method="POST">` to `{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`, which traverses CloudFront's default behavior to the now-live origin, where Herald performs its own fresh Ed25519 signature verification.
+
+**Caddy/Herald split-horizon configuration:** with this layout the instance terminates TLS for the *origin* name while users and webhooks use the *public* name:
+
+```bash
+HERALD_DOMAIN=origin-herald.example.org            # Caddy serves this name
+HERALD_BASE_URL=https://herald.example.org          # Herald advertises this URL
+```
+
+`herald.example.org` DNS points at the CloudFront distribution domain from the `WakeDistributionDomainName` stack output; `origin-herald.example.org` is maintained solely by the boot-DNS publisher.
 
 ### Reference idle watchdog
 
