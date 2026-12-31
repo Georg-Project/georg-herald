@@ -623,14 +623,16 @@ def create_ui_router(
 
     # -- settings ------------------------------------------------------------
 
-    @router.get("/settings", response_class=HTMLResponse)
-    def settings_page(request: Request, flash: str | None = None) -> Response:
-        try:
-            user = require_role(request, UserRole.ADMIN)
-        except RedirectToLoginError:
-            return redirect("/login")
-        except PermissionError:
-            return Response(status_code=403, content="insufficient role")
+    def render_settings_page(
+        request: Request,
+        user: User,
+        *,
+        flash: str | None = None,
+        autoconfigure_did: str = "",
+        autoconfigure_answer_url: str = "",
+        default_caller_id_input: str = "",
+        verify_number_input: str = "",
+    ) -> HTMLResponse:
         with session_factory() as session:
             church = get_church(session)
             data: dict[str, object] = {
@@ -654,6 +656,10 @@ def create_ui_router(
                 "telnyx_dialin_answer_url": (
                     f"{settings.base_url}/webhooks/telnyx/voice/record/answer"
                 ),
+                "autoconfigure_did": autoconfigure_did,
+                "autoconfigure_answer_url": autoconfigure_answer_url,
+                "default_caller_id_input": default_caller_id_input,
+                "verify_number_input": verify_number_input,
                 "caller_id_masked": None,
                 "sms_from_masked": None,
                 "attestation": church.caller_id_attestation.value if church else "unknown",
@@ -674,7 +680,21 @@ def create_ui_router(
                 sms_from = decrypt_or_none(church.sms_from_number)
                 if sms_from:
                     data["sms_from_masked"] = DncService.mask_phone(sms_from)
-        return templates.TemplateResponse(request, "settings.html", context(request, user, **data))
+        response = templates.TemplateResponse(
+            request, "settings.html", context(request, user, **data)
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @router.get("/settings", response_class=HTMLResponse)
+    def settings_page(request: Request, flash: str | None = None) -> Response:
+        try:
+            user = require_role(request, UserRole.ADMIN)
+        except RedirectToLoginError:
+            return redirect("/login")
+        except PermissionError:
+            return Response(status_code=403, content="insufficient role")
+        return render_settings_page(request, user, flash=flash)
 
     @router.post("/settings")
     async def settings_submit(
@@ -948,11 +968,15 @@ def create_ui_router(
     async def telnyx_autoconfigure(
         request: Request,
         csrf_token: Annotated[str, Form()] = "",
+        telnyx_api_key: Annotated[str, Form()] = "",
+        telnyx_public_key: Annotated[str, Form()] = "",
         autoconfigure_did: Annotated[str, Form()] = "",
         autoconfigure_answer_url: Annotated[str, Form()] = "",
+        default_caller_id: Annotated[str, Form()] = "",
+        verify_number: Annotated[str, Form()] = "",
     ) -> Response:
         try:
-            require_role(request, UserRole.ADMIN)
+            user = require_role(request, UserRole.ADMIN)
         except RedirectToLoginError:
             return redirect("/login")
         except PermissionError:
@@ -969,6 +993,17 @@ def create_ui_router(
         def flash_redirect(message: str) -> Response:
             return redirect(f"/settings?flash={urllib.parse.quote(message)}")
 
+        def render_error(message: str) -> HTMLResponse:
+            return render_settings_page(
+                request,
+                user,
+                flash=message,
+                autoconfigure_did=autoconfigure_did,
+                autoconfigure_answer_url=autoconfigure_answer_url,
+                default_caller_id_input=default_caller_id,
+                verify_number_input=verify_number,
+            )
+
         from herald.providers.telnyx import (
             ByoTelnyxProvider,
             TelnyxAutoconfigureError,
@@ -976,6 +1011,18 @@ def create_ui_router(
 
         with session_factory() as session:
             church = get_church(session)
+            if (telnyx_api_key.strip() or telnyx_public_key.strip()) and church is None:
+                church = ChurchSettings(church_name="My Church")
+                session.add(church)
+            creds_updated = False
+            if church is not None and telnyx_api_key.strip():
+                church.telnyx_api_key_enc = box.encrypt(telnyx_api_key.strip())
+                creds_updated = True
+            if church is not None and telnyx_public_key.strip():
+                church.telnyx_public_key_enc = box.encrypt(telnyx_public_key.strip())
+                creds_updated = True
+            if creds_updated:
+                session.commit()
             api_key: str | None = None
             if church is not None and church.telnyx_api_key_enc:
                 try:
@@ -983,7 +1030,7 @@ def create_ui_router(
                 except Exception:
                     api_key = None
             if not api_key:
-                return flash_redirect(
+                return render_error(
                     "Save your Telnyx API key first, then run auto-configure."
                 )
             did = normalize_phone(autoconfigure_did) if autoconfigure_did.strip() else None
@@ -991,7 +1038,7 @@ def create_ui_router(
                 did = normalize_phone(settings.dialin_number)
             answer_url = autoconfigure_answer_url.strip() or None
             if answer_url is not None and not answer_url.startswith(("https://", "http://")):
-                return flash_redirect("Custom wake URL must start with https:// or http://")
+                return render_error("Custom wake URL must start with https:// or http://")
             provider = ByoTelnyxProvider(
                 api_key, (church.telnyx_connection_id or "") if church is not None else ""
             )
@@ -1002,15 +1049,17 @@ def create_ui_router(
                     dialin_answer_url=answer_url,
                 )
             except TelnyxAutoconfigureError as exc:
-                return flash_redirect(f"Telnyx auto-configure failed: {exc}")
+                return render_error(f"Telnyx auto-configure failed: {exc}")
             except Exception:
-                return flash_redirect(
+                return render_error(
                     "Telnyx auto-configure failed: could not reach the Telnyx API."
                 )
             finally:
                 await provider.aclose()
             if church is not None:
                 church.telnyx_connection_id = result.call_control_application_id
+                if result.public_key and not telnyx_public_key.strip():
+                    church.telnyx_public_key_enc = box.encrypt(result.public_key)
                 session.commit()
         verb_cc = "created" if result.call_control_application_created else "updated"
         verb_texml = "created" if result.texml_application_created else "updated"
@@ -1018,6 +1067,8 @@ def create_ui_router(
             f"Telnyx configured: Call Control app {verb_cc} and saved as the "
             f"connection ID; TeXML dial-in app {verb_texml}."
         )
+        if result.public_key and not telnyx_public_key.strip():
+            message += " Webhook Public Key fetched and saved."
         if result.bound_did_masked:
             message += f" Dial-in number {result.bound_did_masked} bound to the TeXML app."
         for warning in result.warnings:

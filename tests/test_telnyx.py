@@ -1191,6 +1191,8 @@ def autoconfigure_transport(
             return httpx.Response(200, json={"data": rows})
         if path == "/v2/phone_numbers/pn-1":
             return httpx.Response(200, json={"data": {"id": "pn-1"}})
+        if path == "/v2/public_key" and method == "GET":
+            return httpx.Response(200, json={"data": {"public": "fetched-ed25519-public-key"}})
         return httpx.Response(404)
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler)), requests
@@ -1371,11 +1373,66 @@ def test_autoconfigure_route_fails_cleanly_without_api_key(tmp_path: Path) -> No
         session.commit()
     response = client.post(
         "/settings/telnyx/autoconfigure",
-        data={"csrf_token": csrf(client)},
-        follow_redirects=True,
+        data={
+            "csrf_token": csrf(client),
+            "autoconfigure_did": "+12025550143",
+            "autoconfigure_answer_url": "https://wake.example.com/telnyx/answer",
+            "default_caller_id": "+12025550199",
+            "verify_number": "+12025550188",
+        },
+        follow_redirects=False,
     )
     assert response.status_code == 200
     assert "Save your Telnyx API key first" in response.text
+    assert 'value="+12025550143"' in response.text
+    assert 'value="https://wake.example.com/telnyx/answer"' in response.text
+    assert 'value="+12025550199"' in response.text
+    assert 'value="+12025550188"' in response.text
+
+
+def test_autoconfigure_route_saves_inline_credentials_and_configures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _app, client, factory = make_ivr_app(tmp_path)
+    login_admin(client)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        church.telnyx_api_key_enc = None
+        church.telnyx_public_key_enc = None
+        session.commit()
+
+    real_client_cls = httpx.AsyncClient
+    autoconf_client, _requests = autoconfigure_transport(existing=False)
+
+    def client_factory(*args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        if "Authorization" in headers:
+            return autoconf_client
+        return real_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={
+            "csrf_token": csrf(client),
+            "telnyx_api_key": "inline-telnyx-key",
+            "autoconfigure_did": "+12025550143",
+        },
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Telnyx configured" in response.text
+    assert "Webhook Public Key fetched and saved." in response.text
+    box = SecretBox(settings.secret_key)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        assert church is not None
+        assert church.telnyx_api_key_enc is not None
+        assert box.decrypt(church.telnyx_api_key_enc) == "inline-telnyx-key"
+        assert church.telnyx_public_key_enc is not None
+        assert box.decrypt(church.telnyx_public_key_enc) == "fetched-ed25519-public-key"
+        assert church.telnyx_connection_id == "cc-app-1"
 
 
 def test_autoconfigure_route_saves_connection_id(

@@ -58,25 +58,24 @@
   <p class="muted">This installation is currently using Plivo. Save your Telnyx credentials below, then check the box to migrate this installation to Telnyx (one-way; the Plivo UI stays hidden afterwards).</p>
   <label><input type="checkbox" name="switch_to_telnyx" value="1"> Switch this installation to Telnyx</label>
   {% endif %}
-  <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
+  <p class="muted">Paste your Telnyx API Key (from Mission Control → Keys &amp; Credentials), then click <strong>Auto-configure Telnyx account</strong> — Herald will fetch your webhook Public Key and configure your voice apps automatically. Credentials are encrypted at rest and never displayed after saving.</p>
   <label>API Key {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="telnyx_api_key" placeholder="{{ '(unchanged)' if telnyx_configured else '' }}" autocomplete="new-password">
-  <label>Call Control Connection ID {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
-  <input type="text" name="telnyx_connection_id" value="{{ telnyx_connection_id or '' }}" autocomplete="off">
-  <label>Public Key (Ed25519 webhook signing, base64) {% if telnyx_public_key_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
-  <input type="password" name="telnyx_public_key" placeholder="{{ '(unchanged)' if telnyx_public_key_configured else '' }}" autocomplete="new-password">
-  <label>Call Control webhook URL — paste this into your Telnyx Call Control application</label>
-  <input type="text" readonly value="{{ telnyx_voice_events_url }}" onclick="this.select()" aria-label="Telnyx Call Control webhook URL" class="webhook-url">
-  <label>TeXML dial-in answer URL — paste this into your Telnyx TeXML application</label>
-  <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
-  <h3>One-click auto-configure</h3>
-  <p class="muted">Creates (or updates) the Outbound Voice Profile, Call Control application, and TeXML dial-in application on your Telnyx account, points their webhooks at this installation, saves the connection ID automatically, and binds your dial-in number when it exists on the account. Safe to run repeatedly.</p>
-  <div class="row">
-    <div><label>Dial-in number to bind (E.164, optional)</label>
-    <input type="tel" name="autoconfigure_did" placeholder="+1XXXXXXXXXX"></div>
-    <div><label>Custom TeXML wake URL (optional)</label>
-    <input type="url" name="autoconfigure_answer_url" placeholder="{{ telnyx_dialin_answer_url }}"></div>
-  </div>
+  <label>Dial-in number to bind (E.164, optional)</label>
+  <input type="tel" name="autoconfigure_did" placeholder="+1XXXXXXXXXX" value="{{ autoconfigure_did or '' }}">
+  <details style="margin-top: 0.75rem;">
+    <summary class="muted">Advanced / manual Telnyx setup</summary>
+    <label>Public Key (Ed25519 webhook signing, base64) {% if telnyx_public_key_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+    <input type="password" name="telnyx_public_key" placeholder="{{ '(unchanged)' if telnyx_public_key_configured else '(auto-fetched by Auto-configure)' }}" autocomplete="new-password">
+    <label>Call Control Connection ID {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
+    <input type="text" name="telnyx_connection_id" value="{{ telnyx_connection_id or '' }}" placeholder="(auto-filled by Auto-configure)" autocomplete="off">
+    <label>Custom TeXML wake URL (optional, e.g. AWS Lambda wake Function URL)</label>
+    <input type="url" name="autoconfigure_answer_url" placeholder="{{ telnyx_dialin_answer_url }}" value="{{ autoconfigure_answer_url or '' }}">
+    <label>Call Control webhook URL (read-only)</label>
+    <input type="text" readonly value="{{ telnyx_voice_events_url }}" onclick="this.select()" aria-label="Telnyx Call Control webhook URL" class="webhook-url">
+    <label>TeXML dial-in answer URL (read-only)</label>
+    <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
+  </details>
   <div class="actions">
     <button type="submit" formaction="/settings/telnyx/autoconfigure" class="secondary">Auto-configure Telnyx account</button>
   </div>
@@ -94,15 +93,15 @@
 <div class="card">
   <h2>Voice caller ID</h2>
   <label>Default caller ID (E.164)</label>
-  <input type="tel" name="default_caller_id" placeholder="+1XXXXXXXXXX" value="">
-  <p class="muted">Attestation A: use a Plivo-owned DID you control. Attestation B: verify an external number you own via Plivo's Verified Caller ID OTP flow. Leave blank to keep the current number.</p>
+  <input type="tel" name="default_caller_id" placeholder="+1XXXXXXXXXX" value="{{ default_caller_id_input or '' }}">
+  <p class="muted">Attestation A: use a Telnyx-owned DID you control. Attestation B: verify an external number you own via Telnyx's Verified Caller ID OTP flow. Leave blank to keep the current number.</p>
   {% if caller_id_masked %}<p>Current caller ID: <strong>{{ caller_id_masked }}</strong> ({{ attestation }})</p>{% endif %}
   <h3>Verify church office number</h3>
   <p class="muted">Step 1: enter the number, choose how Telnyx should reach it, and send the verification code. Step 2: enter the code you receive and confirm — the number becomes your caller ID automatically. If your office phone rings through a phone tree, enter the DTMF extension Telnyx should dial.</p>
   <div class="row">
     <div>
       <label>Number to verify (E.164)</label>
-      <input type="tel" name="verify_number" placeholder="+1XXXXXXXXXX">
+      <input type="tel" name="verify_number" placeholder="+1XXXXXXXXXX" value="{{ verify_number_input or '' }}">
     </div>
     <div>
       <label>Verification method</label>

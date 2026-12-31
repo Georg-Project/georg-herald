@@ -61,6 +61,7 @@ class TelnyxAutoconfigureResult:
     texml_application_id: str
     texml_application_created: bool
     bound_did_masked: str | None = None
+    public_key: str | None = None
     warnings: tuple[str, ...] = field(default=())
 
 
@@ -252,6 +253,8 @@ class ByoTelnyxProvider:
         if dialin_number:
             bound_did_masked = await self._bind_did(dialin_number, texml_id, warnings)
 
+        public_key = await self.fetch_public_key()
+
         return TelnyxAutoconfigureResult(
             outbound_voice_profile_id=ovp_id,
             outbound_voice_profile_created=ovp_created,
@@ -260,8 +263,31 @@ class ByoTelnyxProvider:
             texml_application_id=texml_id,
             texml_application_created=texml_created,
             bound_did_masked=bound_did_masked,
+            public_key=public_key,
             warnings=tuple(warnings),
         )
+
+    async def fetch_public_key(self) -> str | None:
+        """Fetch the account's base64 Ed25519 webhook signing public key.
+
+        Telnyx returns ``{"data": {"public": "<base64>"}}`` from
+        ``GET /v2/public_key``. Returns ``None`` if unavailable so
+        auto-configure can still complete and allow manual entry under Advanced.
+        """
+        try:
+            response = await self._client.get(self._url("public_key"))
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            data = response.json().get("data") or {}
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        key = str(data.get("public") or data.get("public_key") or "").strip()
+        return key or None
 
     async def _bind_did(
         self, dialin_number: str, texml_app_id: str, warnings: list[str]
