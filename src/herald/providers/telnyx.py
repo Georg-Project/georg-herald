@@ -50,6 +50,27 @@ class TelnyxAutoconfigureError(RuntimeError):
     """
 
 
+def telnyx_error_detail(exc: httpx.HTTPStatusError) -> str:
+    """Extract human-readable detail from a Telnyx JSON error body.
+
+    Returns an empty string when the body is missing or not the expected
+    ``{"errors": [...]}`` shape. The caller is responsible for redacting
+    phone-number-like substrings before surfacing the result.
+    """
+    try:
+        payload = exc.response.json()
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    errors = payload.get("errors")
+    if not (isinstance(errors, list) and errors and isinstance(errors[0], dict)):
+        return ""
+    first = errors[0]
+    parts = [str(first[key]) for key in ("detail", "title", "code") if first.get(key)]
+    return "; ".join(parts)
+
+
 @dataclass(frozen=True)
 class TelnyxAutoconfigureResult:
     """Summary of a one-click Telnyx auto-configuration run."""
