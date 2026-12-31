@@ -911,6 +911,51 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     assert dashboard.status_code == 200
 
 
+def test_legacy_plivo_install_can_migrate_to_telnyx(tmp_path: Path) -> None:
+    settings, app, client, factory = make_ivr_app(tmp_path)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        church.telephony_provider = "plivo"
+        session.commit()
+    login_admin(client)
+
+    page = client.get("/settings")
+    assert 'name="switch_to_telnyx"' in page.text
+    assert 'name="plivo_auth_id"' in page.text
+
+    # Without the checkbox the installation stays on Plivo.
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "church_name": "T",
+            "telephony_provider": "plivo",
+            "telnyx_connection_id": "conn-1",
+        },
+    )
+    assert response.status_code in (303, 200)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.telephony_provider == "plivo"
+
+    # With the checkbox the installation migrates to Telnyx.
+    response = client.post(
+        "/settings",
+        data={
+            "csrf_token": csrf(client),
+            "action": "save",
+            "church_name": "T",
+            "telephony_provider": "plivo",
+            "switch_to_telnyx": "1",
+        },
+    )
+    assert response.status_code in (303, 200)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalar_one()
+        assert church.telephony_provider == "telnyx"
+
+
 def test_onboarding_telnyx_credentials_count(tmp_path: Path) -> None:
     """A church with only Telnyx credentials passes the onboarding check."""
     settings = HeraldSettings(

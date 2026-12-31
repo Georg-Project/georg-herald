@@ -687,6 +687,7 @@ def create_ui_router(
         plivo_auth_id: Annotated[str, Form()] = "",
         plivo_auth_token: Annotated[str, Form()] = "",
         telephony_provider: Annotated[str, Form()] = "",
+        switch_to_telnyx: Annotated[str, Form()] = "",
         telnyx_api_key: Annotated[str, Form()] = "",
         telnyx_connection_id: Annotated[str, Form()] = "",
         telnyx_public_key: Annotated[str, Form()] = "",
@@ -820,6 +821,7 @@ def create_ui_router(
                 or plivo_auth_token.strip()
                 or telnyx_api_key.strip()
                 or telnyx_public_key.strip()
+                or switch_to_telnyx.strip()
                 or (
                     telephony_provider.strip()
                     and telephony_provider.strip().lower()
@@ -847,6 +849,8 @@ def create_ui_router(
             if plivo_auth_token.strip():
                 church.plivo_auth_token_enc = box.encrypt(plivo_auth_token.strip())
             provider_choice = telephony_provider.strip().lower()
+            if switch_to_telnyx.strip():
+                provider_choice = "telnyx"
             if provider_choice == "telnyx":
                 church.telephony_provider = "telnyx"
             elif provider_choice == "plivo" and church.telephony_provider == "plivo":

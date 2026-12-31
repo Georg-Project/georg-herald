@@ -54,7 +54,10 @@
 <input type="hidden" name="telephony_provider" value="{{ telephony_provider if telephony_provider == 'plivo' else 'telnyx' }}">
 <div class="card" id="telnyx">
   <h2>BYO Telnyx credentials</h2>
-  {% if telephony_provider == 'plivo' %}<p class="muted">This installation is currently using Plivo. Telnyx credentials below take effect when you switch back to Telnyx.</p>{% endif %}
+  {% if telephony_provider == 'plivo' %}
+  <p class="muted">This installation is currently using Plivo. Save your Telnyx credentials below, then check the box to migrate this installation to Telnyx (one-way; the Plivo UI stays hidden afterwards).</p>
+  <label><input type="checkbox" name="switch_to_telnyx" value="1"> Switch this installation to Telnyx</label>
+  {% endif %}
   <p class="muted">Credentials are encrypted at rest and never displayed after saving.</p>
   <label>API Key {% if telnyx_configured %}<span class="badge ok">Configured</span>{% endif %}</label>
   <input type="password" name="telnyx_api_key" placeholder="{{ '(unchanged)' if telnyx_configured else '' }}" autocomplete="new-password">
