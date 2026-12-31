@@ -1177,20 +1177,23 @@ def create_ui_router(
                             telnyx_did_options=existing_numbers,
                         )
                     if choice == "buy_new" or (not choice and not existing_numbers):
-                        closest = await provider.find_closest_available_number(reference_number)
-                        if closest is None:
-                            raise TelnyxAutoconfigureError(
-                                "Telnyx did not return an available US local phone number."
-                            )
-                        _order_id, order_state = await provider.purchase_phone_number(
-                            closest, result.texml_application_id
-                        )
-                        if order_state == "success":
-                            selected_did = normalize_phone(closest) or closest
-                            selected_did_masked = mask_e164(selected_did)
-                            did_purchased = True
-                        else:
+                        if await provider.has_pending_number_order():
                             did_order_pending = True
+                        else:
+                            closest = await provider.find_closest_available_number(reference_number)
+                            if closest is None:
+                                raise TelnyxAutoconfigureError(
+                                    "Telnyx did not return an available US local phone number."
+                                )
+                            _order_id, order_state = await provider.purchase_phone_number(
+                                closest, result.texml_application_id
+                            )
+                            if order_state == "success":
+                                selected_did = normalize_phone(closest) or closest
+                                selected_did_masked = mask_e164(selected_did)
+                                did_purchased = True
+                            else:
+                                did_order_pending = True
                     elif choice:
                         choice_normalized = normalize_phone(choice)
                         selected_row: dict[str, str] | None = None

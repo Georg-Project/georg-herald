@@ -335,6 +335,14 @@ class ByoTelnyxProvider:
                         return phone_number
         return None
 
+    async def has_pending_number_order(self) -> bool:
+        """Return True if the Telnyx account already has a pending number order."""
+        response = await self._config_request(
+            "GET", "number_orders?filter%5Bstatus%5D=pending&page%5Bsize%5D=1"
+        )
+        rows = response.json().get("data") or []
+        return bool(isinstance(rows, list) and rows)
+
     async def purchase_phone_number(
         self, phone_e164: str, connection_id: str
     ) -> tuple[str, str]:

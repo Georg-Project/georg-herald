@@ -1135,6 +1135,7 @@ def autoconfigure_transport(
     fail_status: int | None = None,
     order_status: int | None = None,
     order_state: str = "success",
+    pending_orders: bool = False,
 ) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
     """Mock Telnyx API for auto-configuration.
 
@@ -1197,6 +1198,9 @@ def autoconfigure_transport(
             return httpx.Response(
                 200, json={"data": [{"phone_number": "+15125550199"}]}
             )
+        if path == "/v2/number_orders" and method == "GET":
+            rows = [{"id": "order-pending-1", "status": "pending"}] if pending_orders else []
+            return httpx.Response(200, json={"data": rows})
         if path == "/v2/number_orders" and method == "POST":
             if order_status is not None:
                 return httpx.Response(order_status, json={"errors": [{"detail": "secret-detail"}]})
@@ -2065,3 +2069,19 @@ def test_autoconfigure_pending_or_failed_number_order_does_not_activate_dialin(
         church = session.execute(select(ChurchSettings)).scalars().first()
         assert church is not None
         assert church.telnyx_dialin_number_enc is None
+
+    # Rerunning while an order is already pending must NOT place a duplicate order.
+    rerun_client, rerun_requests = autoconfigure_transport(
+        existing=True, with_did=False, pending_orders=True
+    )
+    patch_autoconfigure_client(monkeypatch, rerun_client)
+    response = client.post(
+        "/settings/telnyx/autoconfigure",
+        data={"csrf_token": csrf(client), "church_phone_number": "512-555-0100"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "pending activation" in response.text
+    assert not [
+        r for r in rerun_requests if r.method == "POST" and r.url.path == "/v2/number_orders"
+    ]
