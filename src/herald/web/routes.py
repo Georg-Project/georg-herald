@@ -2314,6 +2314,9 @@ def create_ui_router(
         user = current_user(request)
         if user is None:
             return redirect("/login")
+        status_param = request.query_params.get("status", "")
+        valid_statuses = {s.value for s in RecipientStatus}
+        status_filter = status_param if status_param in valid_statuses else ""
         with session_factory() as session:
             blast = session.get(Blast, blast_id)
             if blast is None:
@@ -2332,13 +2335,44 @@ def create_ui_router(
                 RecipientStatus.VOICEMAIL_RESTARTED,
             }
             has_active_calls = any(status in active_states and count for status, count in rows)
+            recipient_query = select(BlastRecipient).where(
+                BlastRecipient.blast_id == blast_id
+            )
+            if status_filter:
+                recipient_query = recipient_query.where(
+                    BlastRecipient.status == RecipientStatus(status_filter)
+                )
+            recipient_query = recipient_query.order_by(
+                BlastRecipient.status, BlastRecipient.display_name, BlastRecipient.id
+            )
+            recipients = list(session.execute(recipient_query).scalars().all())
+            recipient_rows = []
+            any_purged = False
+            for recipient in recipients:
+                if recipient.phone_e164_enc == b"":
+                    phone_display = "(purged)"
+                    any_purged = True
+                else:
+                    decrypted = decrypt_or_none(recipient.phone_e164_enc)
+                    phone_display = decrypted if decrypted else "(unavailable)"
+                recipient_rows.append(
+                    {
+                        "display_name": recipient.display_name or "—",
+                        "phone": phone_display,
+                        "status": recipient.status.value,
+                        "restart_count": recipient.restart_count,
+                        "billed_amount_usd": recipient.billed_amount_usd,
+                        "error_message": recipient.error_message or "—",
+                    }
+                )
+            is_voice = blast.channel.value == "voice"
             session.expunge_all()
         cancellable = blast.status in (
             BlastStatus.RUNNING,
             BlastStatus.CONFIRMED,
             BlastStatus.DRAFT,
         ) or has_active_calls
-        return templates.TemplateResponse(
+        response = templates.TemplateResponse(
             request,
             "blast_detail.html",
             context(
@@ -2347,9 +2381,15 @@ def create_ui_router(
                 blast=blast,
                 status_breakdown=breakdown,
                 cancellable=cancellable,
+                recipients=recipient_rows,
+                any_purged=any_purged,
+                is_voice=is_voice,
+                status_filter=status_filter,
                 flash=None,
             ),
         )
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @router.post("/blasts/{blast_id}/cancel")
     async def blast_cancel(

@@ -28,4 +28,43 @@
     </tbody>
   </table>
 </div>
+<div class="card">
+  <h2>Recipients</h2>
+  <p>
+    <a href="/blasts/{{ blast.id }}"{% if not status_filter %} class="muted"{% endif %}>All</a>
+    {% for status, count in status_breakdown %}
+      · <a href="/blasts/{{ blast.id }}?status={{ status }}"{% if status_filter == status %} class="muted"{% endif %}>{{ status }}</a>
+    {% endfor %}
+  </p>
+  {% if any_purged %}
+  <p class="muted">Recipient phone numbers were purged after the retention window; delivery outcomes remain.</p>
+  {% endif %}
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Phone</th>
+        <th>Status</th>
+        {% if is_voice %}<th>Restarts</th>{% endif %}
+        <th>Cost</th>
+        <th>Details</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for r in recipients %}
+      <tr>
+        <td>{{ r.display_name }}</td>
+        <td>{{ r.phone }}</td>
+        <td><span class="badge {{ 'ok' if r.status in ('completed','delivered','sent') else 'err' if r.status in ('failed','cancelled') else 'neutral' if r.status == 'dnc_skipped' else 'warn' }}">{{ r.status }}</span></td>
+        {% if is_voice %}<td>{{ r.restart_count }}</td>{% endif %}
+        <td>{% if r.billed_amount_usd is not none %}${{ '%.4f'|format(r.billed_amount_usd) }}{% else %}—{% endif %}</td>
+        <td>{{ r.error_message }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if not recipients %}
+  <p class="muted">No recipients{% if status_filter %} with status "{{ status_filter }}"{% endif %}.</p>
+  {% endif %}
+</div>
 {% endblock %}
