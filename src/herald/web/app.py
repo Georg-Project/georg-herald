@@ -71,9 +71,11 @@ def telephony_provider_name(session_factory: sessionmaker[Session]) -> str:
     with session_factory() as session:
         church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
         if church is None:
+            return "telnyx"
+        name = str(church.telephony_provider or "").strip().lower()
+        if name == "plivo":
             return "plivo"
-        name = str(church.telephony_provider or "plivo").strip().lower()
-        return name if name in ("plivo", "telnyx") else "plivo"
+        return "telnyx"
 
 
 def resolve_telnyx_credentials(

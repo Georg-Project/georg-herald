@@ -78,8 +78,8 @@ def voice_webhook_path(session: Session, suffix: str) -> str:
     dial time, so blast/test routing identifiers travel as query parameters.
     """
     church = session.execute(select(ChurchSettings).limit(1)).scalars().first()
-    provider = str(getattr(church, "telephony_provider", "plivo") or "plivo")
-    if provider.strip().lower() == "telnyx":
+    provider = str(getattr(church, "telephony_provider", "") or "").strip().lower()
+    if provider != "plivo":
         if suffix.startswith("test/"):
             asset_id = suffix.removeprefix("test/")
             return f"/webhooks/telnyx/voice/events?mode=test&asset_id={asset_id}"

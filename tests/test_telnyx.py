@@ -875,13 +875,17 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
 
     page = client.get("/settings")
     assert page.status_code == 200
-    assert 'name="telephony_provider"' in page.text
     assert 'name="telnyx_api_key"' in page.text
     assert "/webhooks/telnyx/voice/events" in page.text
     assert "/webhooks/telnyx/voice/record/answer" in page.text
-    assert 'option value="telnyx" selected' in page.text
 
-    # Switch to plivo.
+    # Plivo is hidden from the UI: no selector option or credential fields.
+    assert 'option value="plivo"' not in page.text
+    assert 'name="plivo_auth_id"' not in page.text
+    assert 'id="plivo"' not in page.text
+
+    # Attempts to switch to plivo through the UI are ignored: the church stays
+    # on Telnyx unless it is already a Plivo installation.
     response = client.post(
         "/settings",
         data={
@@ -894,9 +898,9 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     assert response.status_code in (303, 200)
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
-        assert church.telephony_provider == "plivo"
+        assert church.telephony_provider == "telnyx"
     page = client.get("/settings")
-    assert 'option value="plivo" selected' in page.text
+    assert 'name="plivo_auth_id"' not in page.text
 
     # Onboarding treats configured Telnyx credentials as telephony-configured.
     with factory() as session:
@@ -1005,3 +1009,49 @@ def test_cancelled_recipient_dtmf_optout_still_recorded(env, tmp_path: Path) -> 
         assert len(entries) == 1
         assert entries[0].channel == DncChannel.VOICE
     assert telephony.plays == []
+
+
+def test_alembic_0009_preserves_existing_plivo_installs(tmp_path: Path) -> None:
+    """Rows with Plivo credentials keep telephony_provider='plivo'; rows
+    without them (and fresh installs) default to 'telnyx'."""
+    from alembic import command
+    from alembic.config import Config
+
+    db_path = tmp_path / "scratch.db"
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(config, "0008_guest_recording_submissions")
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    base_cols = (
+        "id, church_name, caller_id_attestation, sms_10dlc_status, oidc_provider,"
+        " onboarding_dismissed, max_recipients_per_blast, max_spend_usd_per_blast,"
+        " standing_phone_enabled, dropbox_enabled, updated_at"
+    )
+    base_vals = (
+        "'{id}', '{name}', 'unknown', 'unconfigured', 'disabled',"
+        " 0, 500, 25.0, 0, 0, '2026-01-01 00:00:00'"
+    )
+    conn.execute(
+        f"INSERT INTO church_settings ({base_cols}, plivo_auth_id_enc) VALUES ("
+        + base_vals.format(id="plivo-row", name="Plivo Church")
+        + ", X'0102')"
+    )
+    conn.execute(
+        f"INSERT INTO church_settings ({base_cols}) VALUES ("
+        + base_vals.format(id="fresh-row", name="Fresh Church")
+        + ")"
+    )
+    conn.commit()
+    conn.close()
+    command.upgrade(config, "head")
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = dict(
+            conn.execute("SELECT id, telephony_provider FROM church_settings").fetchall()
+        )
+        assert rows["plivo-row"] == "plivo"
+        assert rows["fresh-row"] == "telnyx"
+    finally:
+        conn.close()

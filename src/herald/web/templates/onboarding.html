@@ -41,7 +41,7 @@
   <ol class="onboarding-steps">
     <li class="{% if onboarding.plivo_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.plivo_configured %}&#10003;{% endif %}</span>
-      <span>Enter your BYO telephony credentials (Plivo Auth ID &amp; Token, or Telnyx API key &amp; connection)</span>
+      <span>Enter your BYO Telnyx credentials (API key &amp; Call Control connection)</span>
       {% if user.role.value == 'admin' %}<a href="/settings#plivo">Open Settings</a>{% endif %}
     </li>
     <li class="{% if onboarding.caller_id_configured %}done{% endif %}">

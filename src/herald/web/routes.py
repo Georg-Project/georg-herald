@@ -637,7 +637,7 @@ def create_ui_router(
                 "church": church,
                 "plivo_configured": bool(church and church.plivo_auth_id_enc),
                 "telephony_provider": (
-                    str(church.telephony_provider or "plivo") if church else "plivo"
+                    str(church.telephony_provider or "telnyx") if church else "telnyx"
                 ),
                 "telnyx_configured": bool(
                     church and church.telnyx_api_key_enc and church.telnyx_connection_id
@@ -686,7 +686,7 @@ def create_ui_router(
         max_spend_usd_per_blast: Annotated[float, Form()] = 25.0,
         plivo_auth_id: Annotated[str, Form()] = "",
         plivo_auth_token: Annotated[str, Form()] = "",
-        telephony_provider: Annotated[str, Form()] = "plivo",
+        telephony_provider: Annotated[str, Form()] = "",
         telnyx_api_key: Annotated[str, Form()] = "",
         telnyx_connection_id: Annotated[str, Form()] = "",
         telnyx_public_key: Annotated[str, Form()] = "",
@@ -820,8 +820,15 @@ def create_ui_router(
                 or plivo_auth_token.strip()
                 or telnyx_api_key.strip()
                 or telnyx_public_key.strip()
-                or telephony_provider.strip().lower() != (church.telephony_provider or "plivo")
-                or telnyx_connection_id.strip() != (church.telnyx_connection_id or "")
+                or (
+                    telephony_provider.strip()
+                    and telephony_provider.strip().lower()
+                    != (church.telephony_provider or "telnyx")
+                )
+                or (
+                    telnyx_connection_id.strip()
+                    and telnyx_connection_id.strip() != (church.telnyx_connection_id or "")
+                )
                 or default_caller_id.strip()
                 or sms_from_number.strip()
                 or verify_number.strip()
@@ -840,8 +847,12 @@ def create_ui_router(
             if plivo_auth_token.strip():
                 church.plivo_auth_token_enc = box.encrypt(plivo_auth_token.strip())
             provider_choice = telephony_provider.strip().lower()
-            if provider_choice in ("plivo", "telnyx"):
-                church.telephony_provider = provider_choice
+            if provider_choice == "telnyx":
+                church.telephony_provider = "telnyx"
+            elif provider_choice == "plivo" and church.telephony_provider == "plivo":
+                # Plivo is hidden from the UI (owner decision 2026-12-31, ADR
+                # 0006): only installations already on Plivo may stay on it.
+                church.telephony_provider = "plivo"
             if telnyx_api_key.strip():
                 church.telnyx_api_key_enc = box.encrypt(telnyx_api_key.strip())
             if telnyx_connection_id.strip():

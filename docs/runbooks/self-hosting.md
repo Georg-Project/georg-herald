@@ -56,9 +56,29 @@ Create a tunnel, route `herald.example.org` to `http://localhost:8000`, and run 
 
 ## Telephony provider selection
 
-Herald supports two bring-your-own telephony providers: **Plivo** (default) and **Telnyx** ([ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md)). Choose the provider in **Settings → Telephony provider**. Credentials for both providers can be stored (encrypted) side by side; only the selected provider is used. Switching providers takes effect immediately without a restart.
+Herald supports two bring-your-own telephony providers: **Telnyx** (default) and **Plivo** ([ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md)). **New installations use Telnyx**: Plivo is hidden from the Settings UI (owner decision, 2026-12-31) because Plivo gates SMS behind an enterprise tier most churches cannot use. Existing installations that already configured Plivo credentials before this change keep Plivo as their provider and retain the Plivo credential UI. The Telnyx setup below is the primary documented path; the Plivo sections apply only to legacy Plivo installations.
 
-## BYO Plivo onboarding
+## BYO Telnyx onboarding (primary path)
+
+1. In **Settings → Telephony provider**, select **Telnyx**.
+2. In the Telnyx portal, create or copy:
+   - an **API key** (Mission Control → Auth),
+   - a **Call Control application** connection id,
+   - the account's **public key** (Ed25519 webhook signing key, base64).
+3. Enter all three in **Settings → BYO Telnyx credentials**. Keys are encrypted at rest and never displayed again.
+4. In the Telnyx Call Control application, set the webhook URL to the read-only **Call Control webhook URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/events`), and assign the application to the church's Telnyx number.
+5. Voice caller ID works the same as Plivo: use a Telnyx-owned DID or verify an external number through the OTP flow in Settings.
+6. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
+
+### Telnyx dial-in phone recording (optional)
+
+1. Rent or choose a Telnyx DID and create a **TeXML application** in the Telnyx portal.
+2. Set `HERALD_DIALIN_NUMBER` to that number.
+3. Point the TeXML application's **voice URL** at the read-only **TeXML dial-in answer URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`) with method `POST`, and assign the application to the DID.
+4. The IVR flow is identical to the Plivo flow: one-time or standing 6-digit codes, record up to 300 seconds, `1` listen, `2` re-record, `3` save with a spoken 3-digit confirmation number.
+
+
+## BYO Plivo onboarding (legacy installations only)
 
 ### Voice caller ID
 
@@ -81,25 +101,6 @@ To let administrators record blast audio by phone:
 Each session PIN is a one-time 6-digit code valid for `HERALD_DIALIN_PIN_TTL_MINUTES` (default 15, maximum 60). Recordings are limited to 300 seconds and normalized exactly like uploads.
 
 For Georg-hosted instances using the shared dial-in number, the operator instead sets `HERALD_DIALIN_ROUTER_URL` and `HERALD_DIALIN_ROUTER_SECRET` (provisioned per-deployment by the operator); the church does not need its own DID for this feature in that mode. Self-hosters never need these variables.
-
-## BYO Telnyx onboarding
-
-1. In **Settings → Telephony provider**, select **Telnyx**.
-2. In the Telnyx portal, create or copy:
-   - an **API key** (Mission Control → Auth),
-   - a **Call Control application** connection id,
-   - the account's **public key** (Ed25519 webhook signing key, base64).
-3. Enter all three in **Settings → BYO Telnyx credentials**. Keys are encrypted at rest and never displayed again.
-4. In the Telnyx Call Control application, set the webhook URL to the read-only **Call Control webhook URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/events`), and assign the application to the church's Telnyx number.
-5. Voice caller ID works the same as Plivo: use a Telnyx-owned DID or verify an external number through the OTP flow in Settings.
-6. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
-
-### Telnyx dial-in phone recording (optional)
-
-1. Rent or choose a Telnyx DID and create a **TeXML application** in the Telnyx portal.
-2. Set `HERALD_DIALIN_NUMBER` to that number.
-3. Point the TeXML application's **voice URL** at the read-only **TeXML dial-in answer URL** shown in Settings (`{HERALD_BASE_URL}/webhooks/telnyx/voice/record/answer`) with method `POST`, and assign the application to the DID.
-4. The IVR flow is identical to the Plivo flow: one-time or standing 6-digit codes, record up to 300 seconds, `1` listen, `2` re-record, `3` save with a spoken 3-digit confirmation number.
 
 #### Guest and ministry recording inbox (optional)
 

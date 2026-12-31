@@ -21,8 +21,15 @@ def upgrade() -> None:
             "telephony_provider",
             sa.String(length=16),
             nullable=False,
-            server_default="plivo",
+            server_default="telnyx",
         ),
+    )
+    # Existing installs with Plivo credentials already configured keep Plivo as
+    # their provider so they do not silently break; everyone else (and all new
+    # installs) defaults to Telnyx (owner decision, 2026-12-31).
+    op.execute(
+        "UPDATE church_settings SET telephony_provider = 'plivo' "
+        "WHERE plivo_auth_id_enc IS NOT NULL"
     )
     op.add_column(
         "church_settings",

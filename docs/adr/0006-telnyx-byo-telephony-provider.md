@@ -12,7 +12,9 @@ Herald launched with Plivo as its only bring-your-own (BYO) telephony provider (
 
 ## Decision
 
-Herald supports **Telnyx** as a first-class BYO telephony provider alongside Plivo. `church_settings.telephony_provider` (`"plivo"` default, `"telnyx"` alternative) selects the active provider per operation through the `LazyTelephonyProvider` facade, so switching providers in Settings takes effect without a restart. All existing Plivo code, webhooks, and tests remain intact; inactive-provider credentials stay encrypted but unused.
+Herald supports **Telnyx** as a first-class BYO telephony provider alongside Plivo. `church_settings.telephony_provider` selects the active provider per operation through the `LazyTelephonyProvider` facade, so switching providers takes effect without a restart. All existing Plivo code, webhooks, and tests remain intact; inactive-provider credentials stay encrypted but unused.
+
+**Provider default and UI visibility (owner decision — Xan, 2026-12-31):** Telnyx is the **default** provider. New installations and any installation without Plivo credentials already saved default to `"telnyx"`; the `0009` migration preserves `"plivo"` only for existing databases that already have `plivo_auth_id_enc` populated, so existing Plivo installs do not silently break. Plivo is **hidden from the Settings UI** — no provider selector option, no Plivo credential fields — because Plivo gates SMS behind an enterprise tier (~$1,000/month) and churches must not onboard onto a provider they cannot keep once they want SMS. UI submissions cannot switch a non-Plivo installation to Plivo; installations already on Plivo keep their credential management UI and may stay. The Plivo backend (provider, webhooks, tests) remains fully intact behind the `TelephonyProvider` seam for backward compatibility.
 
 ### MPC emulation with Call Control conferences
 
