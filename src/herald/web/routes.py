@@ -821,6 +821,7 @@ def create_ui_router(
                 or telnyx_api_key.strip()
                 or telnyx_public_key.strip()
                 or telephony_provider.strip().lower() != (church.telephony_provider or "plivo")
+                or telnyx_connection_id.strip() != (church.telnyx_connection_id or "")
                 or default_caller_id.strip()
                 or sms_from_number.strip()
                 or verify_number.strip()

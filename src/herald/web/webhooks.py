@@ -404,7 +404,14 @@ def create_webhooks_router(
         call_control_id = str(payload.get("call_control_id") or "")
         client_state = parse_client_state(str(payload.get("client_state") or ""))
 
-        provider = cast(Any, telephony)
+        for_telnyx = getattr(telephony, "for_telnyx", None)
+        if callable(for_telnyx):
+            try:
+                provider = cast(Any, for_telnyx())
+            except Exception:
+                return Response(status_code=403)
+        else:
+            provider = cast(Any, telephony)
         now = time.monotonic()
         restart_window = float(settings.mpc_restart_window_seconds)
         max_restarts = int(settings.mpc_max_restarts)
@@ -514,7 +521,17 @@ def create_webhooks_router(
                 elif not state.completed:
                     state.completed = True
                     await provider.hangup_call(call_uuid)
-                    recipient.status = RecipientStatus.COMPLETED
+                    end_reason = str(
+                        payload.get("reason")
+                        or payload.get("playback_ended_reason")
+                        or payload.get("status")
+                        or ""
+                    ).lower()
+                    if end_reason in {"failed", "file_not_found", "error", "failure"}:
+                        recipient.status = RecipientStatus.FAILED
+                        recipient.error_message = f"playback_{end_reason}"
+                    else:
+                        recipient.status = RecipientStatus.COMPLETED
             elif event_type == "call.hangup":
                 cause = str(payload.get("hangup_cause") or "").lower()
                 if cause in failure_causes and recipient.status not in (

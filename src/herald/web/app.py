@@ -140,6 +140,17 @@ class LazyPlivoProvider:
     async def end_mpc(self, mpc_name: str) -> None:
         await self._provider().end_mpc(mpc_name)
 
+    async def create_conference(self, call_control_id: str, name: str) -> str:
+        # Telnyx-only provider extension; present so Telnyx voice webhooks can
+        # anchor answered legs regardless of which facade variant is wired.
+        provider = cast(Any, self._provider())
+        conference_id: str = await provider.create_conference(call_control_id, name)
+        return conference_id
+
+    async def hangup_call(self, call_uuid: str) -> None:
+        provider = cast(Any, self._provider())
+        await provider.hangup_call(call_uuid)
+
     async def send_sms(
         self,
         to_e164: str,
@@ -223,6 +234,25 @@ class LazyTelephonyProvider(LazyPlivoProvider):
                 self._cached_telnyx = ByoTelnyxProvider(creds[0], creds[1], creds[2])
             return cast(TelephonyProvider, self._cached_telnyx)
         return super()._provider()
+
+    def for_telnyx(self) -> TelephonyProvider:
+        """Telnyx provider regardless of the currently selected provider.
+
+        Telnyx webhook callbacks concern calls that were placed through Telnyx
+        even if an administrator switched providers mid-flight, so Telnyx
+        webhook handlers must not follow the per-operation dispatch.
+        """
+        from herald.providers.telnyx import ByoTelnyxProvider
+
+        creds = resolve_telnyx_credentials(self._session_factory, self._settings)
+        if creds is None:
+            raise TelephonyNotConfiguredError(
+                "Telnyx credentials are not configured; save them in Church Settings first"
+            )
+        if creds != self._cached_telnyx_key:
+            self._cached_telnyx_key = creds
+            self._cached_telnyx = ByoTelnyxProvider(creds[0], creds[1], creds[2])
+        return cast(TelephonyProvider, self._cached_telnyx)
 
 
 def create_app(

@@ -44,12 +44,12 @@ The `RecordUrl`/`RecordingUrl` download allowlist now additionally permits HTTPS
 
 - SMS sends through `POST /v2/messages` (honoring the unchanged `HERALD_SMS_ENABLED=false` default).
 - Telnyx has no carrier-side DND blocklist equivalent to Plivo's `error_code=200` message filtering, so `list_dnd_blocked_messages` returns an empty list; STOP-keyword inbound handling remains the opt-out mechanism. This is an honest capability gap, not silent omission.
-- Caller-ID verification uses Telnyx's verifications API (`POST /v2/verifications/call` then the by-phone-number verify action). The verification id carries the phone number when Telnyx returns no explicit id.
+- Caller-ID OTP verification has no clean Telnyx equivalent: Telnyx's Verify API verifies contacts through a verify profile, not external caller IDs for a church's existing number. `initiate_caller_id_verification` therefore raises an honest unsupported error and OTP verification returns `False`; Telnyx churches use a Telnyx-owned DID (stronger attestation anyway).
 - 10DLC readiness checks are best-effort: number presence plus messaging-profile linkage. Telnyx brand/campaign depth is not introspected; the check reports `messaging_profile` gaps and otherwise reports `active`.
 
 ### `end_mpc` teardown
 
-`end_mpc` hangs up the single conference leg via an in-memory `mpc_name → call_control_id` map recorded at dial time, falling back to a Telnyx conference-name lookup (`GET /v2/conferences?filter[name]=`) plus conference deletion so teardown survives process restarts.
+`end_mpc` hangs up the single conference leg via an in-memory `mpc_name → call_control_id` map recorded at dial time, falling back to a Telnyx conference-name lookup (`GET /v2/conferences?filter[name]=`) plus per-participant leg hangups (`GET /v2/conferences/{id}/participants`) so teardown survives process restarts; Telnyx ends a conference when its last leg disconnects.
 
 ### Lambda wake-up kit
 
@@ -61,6 +61,7 @@ The `RecordUrl`/`RecordingUrl` download allowlist now additionally permits HTTPS
 - Provider switching is a Settings change; no restart or migration beyond Alembic `0009_telnyx_provider` is required.
 - Inbound SMS webhooks remain Plivo-only in this iteration; Telnyx SMS delivery-status and inbound webhooks are a follow-up if churches need them (voice blasts and dial-in recording are provider-complete).
 - `end_mpc`'s fallback lookup depends on Telnyx conference listing behavior; the in-memory fast path covers the common case.
+- Switching providers mid-blast does not strand webhook-driven playback or teardown: Telnyx webhook handlers resolve the Telnyx provider directly (`LazyTelephonyProvider.for_telnyx`) rather than following the current selection, since a Telnyx event by definition concerns a Telnyx call. Residual limitation: the emergency-cancel path iterates active MPC names through the *currently selected* provider, so a provider switch with calls in flight can leave cancel unable to reach the old provider's legs until the calls end naturally; the per-recipient provider is not persisted (follow-up if needed).
 
 ## Alternatives rejected
 

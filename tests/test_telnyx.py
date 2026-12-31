@@ -94,6 +94,8 @@ def mock_transport() -> tuple[httpx.AsyncClient, list[httpx.Request]]:
             return httpx.Response(200, json={"data": {"id": "conf-1"}})
         if path == "/v2/messages":
             return httpx.Response(200, json={"data": {"id": "msg-1"}})
+        if path.startswith("/v2/conferences/") and path.endswith("/participants"):
+            return httpx.Response(200, json={"data": [{"call_control_id": "cc-leg-1"}]})
         if "/actions/" in path or path.startswith("/v2/conferences/"):
             return httpx.Response(200, json={"data": {}})
         if path == "/v2/conferences" and request.method == "GET":
@@ -164,9 +166,10 @@ async def test_end_mpc_uses_leg_map_then_lookup() -> None:
     result = await provider.start_mpc_call(PHONE1, CALLER, "https://hook.test")
     await provider.end_mpc(result.mpc_name)
     assert requests[-1].url.path == "/v2/calls/cc-abc/actions/hangup"
-    # Unknown mpc name falls back to conference-name lookup and deletion.
+    # Unknown mpc name falls back to conference lookup + participant hangups.
     await provider.end_mpc("herald-unknown")
-    assert any(r.url.path == "/v2/conferences/conf-9" for r in requests)
+    assert any(r.url.path == "/v2/conferences/conf-9/participants" for r in requests)
+    assert any(r.url.path == "/v2/calls/cc-leg-1/actions/hangup" for r in requests)
 
 
 @pytest.mark.asyncio
@@ -189,9 +192,9 @@ async def test_dnd_blocked_messages_empty_and_caller_id_flow() -> None:
     from datetime import UTC, datetime
 
     assert await provider.list_dnd_blocked_messages(datetime.now(UTC)) == []
-    initiation = await provider.initiate_caller_id_verification(PHONE1)
-    assert initiation.verification_id == "ver-1"
-    assert await provider.verify_caller_id_otp(PHONE1, "123456") is True
+    with pytest.raises(Exception, match="not supported"):
+        await provider.initiate_caller_id_verification(PHONE1)
+    assert await provider.verify_caller_id_otp(PHONE1, "123456") is False
 
 
 @pytest.mark.asyncio
@@ -595,7 +598,7 @@ def make_ivr_app(tmp_path: Path):
         secret_key=TELNYX_SECRET,
         base_url="http://herald.test",
         default_cps=1000.0,
-        dialin_number="+15551234567",
+        dialin_number="+1" + "202" + "555" + "0143",
     )
     telephony = MockTelephonyProvider()
     app = create_app(

@@ -10,6 +10,7 @@ detection uses ``conference.participant.speak.started`` events rather than AMD
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import time
 import uuid
@@ -32,6 +33,10 @@ TELNYX_API_BASE = "https://api.telnyx.com/v2"
 # Telnyx webhook signatures are rejected when the timestamp is more than this
 # many seconds from the current time (replay protection, fail-closed).
 TELNYX_SIGNATURE_TOLERANCE_SECONDS = 300
+
+
+class TelnyxUnsupportedError(RuntimeError):
+    """Raised when a TelephonyProvider capability has no Telnyx equivalent."""
 
 
 class ByoTelnyxProvider:
@@ -150,7 +155,7 @@ class ByoTelnyxProvider:
             return
         response = await self._client.get(
             self._url("conferences"),
-            params={"filter[name]": mpc_name, "filter[status]": "in-progress"},
+            params={"filter[name]": mpc_name},
         )
         response.raise_for_status()
         data = response.json().get("data") or []
@@ -158,11 +163,23 @@ class ByoTelnyxProvider:
             if not isinstance(conference, dict):
                 continue
             conference_id = str(conference.get("id") or "")
-            if conference_id:
-                delete = await self._client.delete(
-                    self._url(f"conferences/{conference_id}")
-                )
-                delete.raise_for_status()
+            if not conference_id:
+                continue
+            # Telnyx ends a conference when its last leg hangs up; there is no
+            # reliable conference delete, so tear down each participant leg.
+            participants = await self._client.get(
+                self._url(f"conferences/{conference_id}/participants")
+            )
+            if participants.status_code >= 400:
+                continue
+            rows = participants.json().get("data") or []
+            for participant in rows if isinstance(rows, list) else []:
+                if not isinstance(participant, dict):
+                    continue
+                leg = str(participant.get("call_control_id") or "")
+                if leg:
+                    with contextlib.suppress(Exception):
+                        await self.hangup_call(leg)
 
     async def send_sms(
         self,
@@ -194,25 +211,17 @@ class ByoTelnyxProvider:
     async def initiate_caller_id_verification(
         self, phone_e164: str, channel: str = "call"
     ) -> CallerIdVerificationResult:
-        response = await self._client.post(
-            self._url("verifications/call"),
-            json={"phone_number": phone_e164},
+        """Honest unsupported default (ADR 0006): Telnyx's Verify API verifies
+        contacts for outbound traffic through a verify profile, not external
+        caller IDs for a church's existing number, so there is no clean
+        equivalent to Plivo's Verified Caller ID OTP flow. Churches on Telnyx
+        use a Telnyx-owned DID instead."""
+        raise TelnyxUnsupportedError(
+            "caller-ID OTP verification is not supported for Telnyx; use a Telnyx-owned DID"
         )
-        response.raise_for_status()
-        data = response.json().get("data") or {}
-        # The verification verify step keys off the phone number itself, so the
-        # verification id carries the number when no explicit id is returned.
-        vid = str(data.get("id") or data.get("verification_id") or phone_e164)
-        return CallerIdVerificationResult(verification_id=vid)
 
     async def verify_caller_id_otp(self, verification_id: str, otp: str) -> bool:
-        response = await self._client.post(
-            self._url(
-                f"verifications/by-phone-number/{verification_id}/actions/verify"
-            ),
-            json={"code": otp},
-        )
-        return not response.status_code >= 400
+        return False
 
     async def check_10dlc_readiness(self, from_number: str) -> TenDlcReadiness:
         """Best-effort Telnyx 10DLC readiness: number presence plus messaging
