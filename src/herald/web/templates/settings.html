@@ -74,8 +74,11 @@
     <input type="text" readonly value="{{ telnyx_dialin_answer_url }}" onclick="this.select()" aria-label="Telnyx TeXML dial-in answer URL" class="webhook-url">
   </details>
   <div class="actions">
-    <button type="submit" name="action" value="save">Save telephony settings</button>
+    <!-- Auto-configure stays first in DOM order so pressing Enter in a Telnyx
+         field validates the key through auto-configure (which only saves it
+         once proven valid) instead of storing it unchecked via Save. -->
     <button type="submit" formaction="/settings/telnyx/autoconfigure" class="secondary">{% if telnyx_did_options %}Confirm number{% else %}Auto-configure Telnyx account{% endif %}</button>
+    <button type="submit" name="action" value="save">Save telephony settings</button>
   </div>
 </div>
 {% if telephony_provider == 'plivo' %}
