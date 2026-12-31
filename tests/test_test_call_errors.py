@@ -68,8 +68,10 @@ def env(tmp_path: Path):
             ChurchSettings(
                 church_name="Test Church",
                 telephony_provider="telnyx",
+                telnyx_api_key_enc=box.encrypt("telnyx-key"),
+                telnyx_connection_id="conn-test",
                 default_caller_id=box.encrypt(CALLER),
-                caller_id_attestation=CallerIdAttestation.UNKNOWN,
+                caller_id_attestation=CallerIdAttestation.VERIFIED_EXTERNAL,
             )
         )
         session.commit()
@@ -120,7 +122,26 @@ def decoded_error(location: str) -> str:
     return urllib.parse.unquote_plus(location.split("error=", 1)[1])
 
 
-def test_telnyx_403_unverified_caller_id_shows_guidance(env) -> None:
+def test_unverified_caller_id_gates_test_call_to_setup(env) -> None:
+    """While caller-ID verification is pending, test calls are blocked by the
+    setup gate: the admin is redirected to the verification step instead."""
+    _s, _a, client, telephony, factory = env
+    login_admin(client)
+    asset_id = upload_asset(client, factory)
+    with factory() as session:
+        church = session.execute(select(ChurchSettings)).scalars().first()
+        church.caller_id_attestation = CallerIdAttestation.UNKNOWN
+        session.commit()
+    response = client.post(
+        f"/audio/{asset_id}/test-call",
+        data={"csrf_token": csrf(client), "to_number": PHONE1},
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?tab=telephony"
+    assert len(telephony.calls) == 0
+
+
+def test_telnyx_403_provider_error_is_surfaced_without_phone_leak(env) -> None:
     _s, _a, client, telephony, factory = env
     login_admin(client)
     asset_id = upload_asset(client, factory)
@@ -145,9 +166,7 @@ def test_telnyx_403_unverified_caller_id_shows_guidance(env) -> None:
     assert response.status_code == 303
     location = response.headers["location"]
     message = decoded_error(location)
-    assert "hasn't been verified yet" in message
-    assert "Settings" in message and "Telephony" in message
-    assert "Caller ID not verified" in message
+    assert "Test call failed (403" in message
     # No raw phone numbers anywhere in the redirect URL.
     assert LEAKED not in location
     assert PHONE1 not in location
@@ -180,7 +199,7 @@ def test_telnyx_401_shows_credentials_message(env) -> None:
     assert PHONE1 not in response.headers["location"]
 
 
-def test_missing_caller_id_shows_setup_message_without_provider_call(env) -> None:
+def test_missing_caller_id_gates_to_setup_without_provider_call(env) -> None:
     _s, _a, client, telephony, factory = env
     login_admin(client)
     asset_id = upload_asset(client, factory)
@@ -192,20 +211,17 @@ def test_missing_caller_id_shows_setup_message_without_provider_call(env) -> Non
         f"/audio/{asset_id}/test-call",
         data={"csrf_token": csrf(client), "to_number": PHONE1},
     )
+    # Without a caller ID the installation is unconfigured, so the setup gate
+    # redirects to the initial-setup page before any provider call.
     assert response.status_code == 303
-    message = decoded_error(response.headers["location"])
-    assert "No Caller ID is configured yet" in message
+    assert response.headers["location"] == "/settings?tab=telephony"
     assert len(telephony.calls) == 0
 
 
-def test_invalid_destination_still_422_without_caller_id(env) -> None:
+def test_invalid_destination_still_422(env) -> None:
     _s, _a, client, telephony, factory = env
     login_admin(client)
     asset_id = upload_asset(client, factory)
-    with factory() as session:
-        church = session.execute(select(ChurchSettings)).scalars().first()
-        church.default_caller_id = None
-        session.commit()
     response = client.post(
         f"/audio/{asset_id}/test-call",
         data={"csrf_token": csrf(client), "to_number": "not-a-number"},

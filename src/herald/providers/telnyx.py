@@ -474,6 +474,18 @@ class ByoTelnyxProvider:
                     numbers.append(number)
         return numbers
 
+    async def is_number_verified(self, e164: str) -> bool:
+        """True when ``e164`` is already a verified caller-ID number on the account.
+
+        Fails closed to ``False`` on any API error so a network problem can
+        never skip the OTP verification step.
+        """
+        try:
+            numbers = await self.list_verified_numbers()
+        except Exception:
+            return False
+        return e164 in numbers
+
     async def start_mpc_call(
         self,
         to_e164: str,

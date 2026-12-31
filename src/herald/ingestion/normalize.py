@@ -20,6 +20,21 @@ def normalize_phone(raw: str, default_region: str = "US") -> str | None:
     return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
 
 
+def format_phone_display(phone: str | None) -> str:
+    """Format a US E.164 number as ``XXX-XXX-XXXX`` for display and prefill.
+
+    Non-US E.164 numbers and non-phone strings are returned unchanged;
+    ``None`` becomes an empty string.
+    """
+    if phone is None:
+        return ""
+    text = phone.strip()
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if text.startswith("+1") and len(digits) == 11:
+        return f"{digits[1:4]}-{digits[4:7]}-{digits[7:11]}"
+    return text
+
+
 def redact_snippet(raw: str, max_len: int = 12) -> str:
     """Return a redacted, truncated snippet of raw input safe for logs/UI.
 

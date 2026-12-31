@@ -25,6 +25,7 @@ from herald.db.models import (
     AudioSource,
     BlastChannel,
     BlastRecipient,
+    CallerIdAttestation,
     ChurchSettings,
     DncChannel,
     DncEntry,
@@ -878,8 +879,9 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     page = client.get("/settings?tab=telephony")
     assert page.status_code == 200
     assert 'name="telnyx_api_key"' in page.text
-    assert "/webhooks/telnyx/voice/events" in page.text
-    assert "/webhooks/telnyx/voice/record/answer" in page.text
+    advanced = client.get("/settings?tab=advanced")
+    assert "/webhooks/telnyx/voice/events" in advanced.text
+    assert "/webhooks/telnyx/voice/record/answer" in advanced.text
 
     # Plivo is hidden from the UI: no selector option or credential fields.
     assert 'option value="plivo"' not in page.text
@@ -904,10 +906,13 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     page = client.get("/settings?tab=telephony")
     assert 'name="plivo_auth_id"' not in page.text
 
-    # Onboarding treats configured Telnyx credentials as telephony-configured.
+    # Fully configured and verified Telnyx credentials unlock the dashboard.
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
         church.telephony_provider = "telnyx"
+        box = SecretBox(settings.secret_key)
+        church.default_caller_id = box.encrypt("+12025550142")
+        church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
         session.commit()
     dashboard = client.get("/")
     assert dashboard.status_code == 200
@@ -1402,10 +1407,9 @@ def test_autoconfigure_route_fails_cleanly_without_api_key(tmp_path: Path) -> No
     )
     assert response.status_code == 200
     assert "Save your Telnyx API key first" in response.text
-    assert 'value="+12025550143"' in response.text
-    assert 'value="https://wake.example.com/telnyx/answer"' in response.text
-    assert 'value="+12025550199"' in response.text
-    assert 'value="+12025550188"' in response.text
+    # Church phone / caller / verify inputs re-render on the telephony tab.
+    assert 'value="202-555-0199"' in response.text
+    assert 'value="202-555-0188"' in response.text
 
 
 def test_autoconfigure_route_saves_inline_credentials_and_configures(
@@ -1719,7 +1723,7 @@ def test_settings_autoconfigure_failed_key_does_not_replace_working_credentials(
     )
     assert response.status_code == 200
     assert "auto-configure failed" in response.text
-    assert "+15125550199" in response.text
+    assert "512-555-0199" in response.text
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalars().first()
         assert church is not None
@@ -1867,7 +1871,7 @@ def test_autoconfigure_existing_numbers_renders_picker_without_ordering(
     assert response.status_code == 200
     assert "Choose your Herald dial-in number" in response.text
     assert 'name="tab" value="telephony"' in response.text
-    assert "+12025550143" in response.text
+    assert "202-555-0143" in response.text
     assert 'value="buy_new"' in response.text
     assert "Confirm number" in response.text
     assert not [r for r in requests if r.url.path == "/v2/number_orders"]
@@ -1969,7 +1973,6 @@ def test_autoconfigure_number_order_error_is_clean_and_preserves_inputs(
     assert "HTTP 402" in response.text
     assert "secret-detail" not in response.text
     assert "telnyx-api-key-test" not in response.text
-    assert 'value="https://wake.example.com/telnyx/answer"' in response.text
     assert 'value="(512) 555-0100"' in response.text
 
 
@@ -1982,10 +1985,12 @@ def test_audio_page_uses_saved_telnyx_dialin_without_env(tmp_path: Path) -> None
         church = session.execute(select(ChurchSettings)).scalars().first()
         assert church is not None
         church.telnyx_dialin_number_enc = box.encrypt("+15125550199")
+        church.default_caller_id = box.encrypt("+12025550142")
+        church.caller_id_attestation = CallerIdAttestation.VERIFIED_EXTERNAL
         session.commit()
     response = client.get("/audio")
     assert response.status_code == 200
-    assert "+15125550199" in response.text
+    assert "512-555-0199" in response.text
 
 
 def test_caller_id_otp_confirm_marks_verified_cookie_number_not_prefilled_caller_id(

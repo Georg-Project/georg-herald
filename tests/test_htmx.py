@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from herald.auth.passwords import hash_password
 from herald.auth.sessions import SESSION_COOKIE_NAME
 from herald.config import HeraldSettings
-from herald.db.models import ChurchSettings, User, UserRole
+from herald.db.models import CallerIdAttestation, ChurchSettings, User, UserRole
 from herald.providers.telephony import MockTelephonyProvider
 from herald.security.crypto import SecretBox
 from herald.web.app import create_app
@@ -61,9 +61,12 @@ def env(tmp_path: Path):
         session.add(
             ChurchSettings(
                 church_name="Test Church",
-                telephony_provider="plivo",
+                telephony_provider="telnyx",
+                telnyx_api_key_enc=box.encrypt("test-telnyx-key"),
+                telnyx_connection_id="conn-test",
                 default_caller_id=box.encrypt(CALLER),
                 sms_from_number=box.encrypt(CALLER),
+                caller_id_attestation=CallerIdAttestation.VERIFIED_EXTERNAL,
             )
         )
         session.commit()
