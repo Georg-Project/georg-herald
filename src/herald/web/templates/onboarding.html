@@ -42,7 +42,7 @@
     <li class="{% if onboarding.plivo_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.plivo_configured %}&#10003;{% endif %}</span>
       <span>Enter your Telnyx API key and church phone number</span>
-      {% if user.role.value == 'admin' %}<a href="/settings#telnyx">Open Settings</a>{% endif %}
+      {% if user.role.value == 'admin' %}<a href="/settings?tab=telephony">Open Settings</a>{% endif %}
     </li>
     <li class="{% if onboarding.caller_id_configured %}done{% endif %}">
       <span class="step-check" aria-hidden="true">{% if onboarding.caller_id_configured %}&#10003;{% endif %}</span>
@@ -51,7 +51,7 @@
       {% else %}
       <span>Verify your caller ID / DID</span>
       {% endif %}
-      {% if user.role.value == 'admin' %}<a href="/settings">Open Settings</a>{% endif %}
+      {% if user.role.value == 'admin' %}<a href="/settings?tab=telephony">Open Settings</a>{% endif %}
       {% if sms_enabled %}
       <span class="webhook-copy">
         <input type="text" readonly value="{{ sms_webhook_url }}" onclick="this.select()" aria-label="Inbound SMS webhook URL" class="webhook-url">

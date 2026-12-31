@@ -61,14 +61,14 @@ Herald supports two bring-your-own telephony providers: **Telnyx** (default) and
 ## BYO Telnyx onboarding (primary path)
 
 1. In the Telnyx portal (Mission Control → Keys & Credentials), create or copy an **API key**.
-2. In **Settings → BYO Telnyx credentials**, enter the API key and the church's ordinary US phone number (for example `(512) 555-0100`; Herald normalizes 10-digit, 11-digit, and `+1` forms automatically). The church number is encrypted and remembered immediately, but remains unverified until the OTP flow below.
+2. In **Settings → Telephony & Caller ID → BYO Telnyx credentials**, enter the API key and the church's ordinary US phone number (for example `(512) 555-0100`; Herald normalizes 10-digit, 11-digit, and `+1` forms automatically). The church number is encrypted and remembered immediately, but remains unverified until the OTP flow below.
 3. Click **Auto-configure Telnyx account**. Herald fetches the account webhook Public Key automatically and idempotently creates (or updates) on your Telnyx account:
    - the outbound voice profile `Georg Herald Outbound` (US-only),
    - the Call Control application `Georg Herald Voice` with its webhook pointed at this installation — its id is saved as your connection ID automatically,
    - the TeXML dial-in application `Georg Herald Dial-In` pointed at this installation's dial-in answer URL.
    Herald then handles the dial-in number. If the Telnyx account has no existing numbers, it automatically buys the closest available US local number to the church number and binds it to the TeXML app. If the account already has numbers, Herald shows an inline picker instead: choose an existing number or choose purchase of the closest new local number, then click **Confirm number**. Re-running is safe: same-named applications are patched, never duplicated. Inline replacement keys are saved only after this auto-configuration succeeds.
    *Advanced/manual alternative:* open **Advanced / manual Telnyx setup** to override the Public Key, connection ID, custom TeXML wake URL (e.g. the Lambda `/telnyx/answer` wake endpoint), or manually bind a specific dial-in number.
-4. Voice caller ID: use a provider-owned number you control, or verify the church office number in-app under **Settings → Voice caller ID → Verify church office number**. The remembered church phone number is pre-filled; pick **Call** or **SMS**, optionally enter a DTMF extension (for office phone trees), click **Send verification code**, then enter the code Telnyx delivers and click **Confirm & set as Caller ID**. On success the number becomes the verified default caller ID automatically.
+4. Voice caller ID: use a provider-owned number you control, or verify the church office number in-app under **Settings → Telephony & Caller ID → Voice caller ID → Verify church office number**. The remembered church phone number is pre-filled; pick **Call** or **SMS**, optionally enter a DTMF extension (for office phone trees), click **Send verification code**, then enter the code Telnyx delivers and click **Confirm & set as Caller ID**. On success the number becomes the verified default caller ID automatically.
 5. SMS (when enabled) sends through Telnyx `/v2/messages`. Note Telnyx has no carrier-side DND reconciliation equivalent to Plivo's `error_code=200` sync; STOP keyword enforcement differs — see [ADR 0006](../adr/0006-telnyx-byo-telephony-provider.md).
 
 ### Telnyx dial-in phone recording
@@ -157,7 +157,7 @@ Optionally override the canonical endpoints:
 - `HERALD_OIDC_ISSUER` (or legacy `HERALD_PLATFORM_OIDC_ISSUER`) — defaults to `https://id.georg.church`
 - `HERALD_PLATFORM_API_URL` — defaults to `https://api.georg.church`
 
-Alternatively, an admin can save the same values in **Settings → Single Sign-On (OIDC)**. Georg mode pins the configured organization, maps only recognized Georg roles fail-closed, enforces Herald entitlements, supports RP-Initiated Logout, and makes `/healthz` report `platform`.
+Alternatively, an admin can save the same values in **Settings → Sign-In (OIDC) → Single Sign-On (OIDC)**. Georg mode pins the configured organization, maps only recognized Georg roles fail-closed, enforces Herald entitlements, supports RP-Initiated Logout, and makes `/healthz` report `platform`.
 
 ### Custom OIDC URL
 
@@ -169,7 +169,7 @@ Use a custom issuer for Google Workspace, Microsoft 365, Pocket ID, or another O
 - `HERALD_OIDC_CLIENT_SECRET=...`
 - optionally `HERALD_OIDC_ALLOWED_DOMAIN=example.org`
 
-Alternatively, an admin can save the same values in **Settings → Single Sign-On (OIDC)**. At the provider, register the read-only callback URL shown in Settings: `{base_url}/auth/oidc/callback`. Herald uses issuer discovery, Authorization Code + PKCE (S256), cached JWKS verification, single-use state and nonce, and requires `email_verified=true`. If an allowed domain is configured, the verified email must end with that domain.
+Alternatively, an admin can save the same values in **Settings → Sign-In (OIDC) → Single Sign-On (OIDC)**. At the provider, register the read-only callback URL shown in Settings: `{base_url}/auth/oidc/callback`. Herald uses issuer discovery, Authorization Code + PKCE (S256), cached JWKS verification, single-use state and nonce, and requires `email_verified=true`. If an allowed domain is configured, the verified email must end with that domain.
 
 Custom OIDC users do not become administrators automatically. If the verified email matches an existing local user, Herald preserves that user's existing role; otherwise Herald provisions a fail-closed `viewer` account that an administrator may explicitly promote. Custom mode does not require `HERALD_PLATFORM_ORG_ID` or `HERALD_PLATFORM_API_URL`, and `/healthz` remains `standalone`.
 

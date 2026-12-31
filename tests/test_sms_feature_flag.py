@@ -166,7 +166,7 @@ def test_onboarding_hides_sms_card_when_disabled(disabled_env) -> None:
 def test_settings_hides_sms_card_when_disabled(disabled_env) -> None:
     _s, _a, client, _t, _f = disabled_env
     login_admin(client)
-    response = client.get("/settings")
+    response = client.get("/settings?tab=telephony")
     assert response.status_code == 200
     assert "<h2>SMS</h2>" not in response.text
     assert "check_10dlc" not in response.text
@@ -386,7 +386,7 @@ def test_blast_new_shows_sms_when_enabled(enabled_env) -> None:
 def test_settings_shows_sms_card_when_enabled(enabled_env) -> None:
     _s, _a, client, _t, _f = enabled_env
     login_admin(client)
-    response = client.get("/settings")
+    response = client.get("/settings?tab=telephony")
     assert response.status_code == 200
     assert "<h2>SMS</h2>" in response.text
     assert "check_10dlc" in response.text

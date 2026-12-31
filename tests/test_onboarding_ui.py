@@ -285,7 +285,7 @@ def test_sms_webhook_copy_button_in_checklist_and_settings(env) -> None:
     page = client.get("/")
     assert webhook in page.text
     assert "Copy webhook URL" in page.text
-    settings_page = client.get("/settings")
+    settings_page = client.get("/settings?tab=telephony")
     assert settings_page.status_code == 200
     assert webhook in settings_page.text
     assert "Copy webhook URL" in settings_page.text
@@ -313,7 +313,7 @@ def test_checklist_links_to_day1_surfaces(env) -> None:
     _s, _a, client, _t, _f = env
     login_admin(client)
     page = client.get("/")
-    assert "/settings#telnyx" in page.text
+    assert "/settings?tab=telephony" in page.text
     assert "/blasts/new" in page.text
     assert "/audio" in page.text
 

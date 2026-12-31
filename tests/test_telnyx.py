@@ -875,7 +875,7 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     settings, app, client, factory = make_ivr_app(tmp_path)
     login_admin(client)
 
-    page = client.get("/settings")
+    page = client.get("/settings?tab=telephony")
     assert page.status_code == 200
     assert 'name="telnyx_api_key"' in page.text
     assert "/webhooks/telnyx/voice/events" in page.text
@@ -901,7 +901,7 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
         assert church.telephony_provider == "telnyx"
-    page = client.get("/settings")
+    page = client.get("/settings?tab=telephony")
     assert 'name="plivo_auth_id"' not in page.text
 
     # Onboarding treats configured Telnyx credentials as telephony-configured.
@@ -923,7 +923,7 @@ def test_legacy_plivo_install_can_migrate_to_telnyx(tmp_path: Path) -> None:
         session.commit()
     login_admin(client)
 
-    page = client.get("/settings")
+    page = client.get("/settings?tab=telephony")
     assert 'name="switch_to_telnyx"' in page.text
     assert 'name="plivo_auth_id"' in page.text
 
@@ -1470,11 +1470,13 @@ def test_autoconfigure_route_saves_connection_id(
         return real_client_cls(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", client_factory)
-    response = client.post(
+    redirect_response = client.post(
         "/settings/telnyx/autoconfigure",
         data={"csrf_token": csrf(client), "autoconfigure_did": "+12025550143"},
-        follow_redirects=True,
     )
+    assert redirect_response.status_code == 303
+    assert redirect_response.headers["location"].startswith("/settings?tab=telephony&flash=")
+    response = client.get(redirect_response.headers["location"])
     assert response.status_code == 200
     assert "Telnyx configured" in response.text
     with factory() as session:
@@ -1864,6 +1866,7 @@ def test_autoconfigure_existing_numbers_renders_picker_without_ordering(
     )
     assert response.status_code == 200
     assert "Choose your Herald dial-in number" in response.text
+    assert 'name="tab" value="telephony"' in response.text
     assert "+12025550143" in response.text
     assert 'value="buy_new"' in response.text
     assert "Confirm number" in response.text
