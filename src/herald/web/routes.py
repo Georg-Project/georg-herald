@@ -647,7 +647,6 @@ def create_ui_router(
         flash: str | None = None,
         active_tab: str = "general",
         autoconfigure_did: str = "",
-        autoconfigure_answer_url: str = "",
         default_caller_id_input: str = "",
         church_phone_number_input: str = "",
         verify_number_input: str = "",
@@ -679,11 +678,8 @@ def create_ui_router(
                 "telnyx_voice_events_url": (
                     f"{settings.base_url}/webhooks/telnyx/voice/events"
                 ),
-                "telnyx_dialin_answer_url": (
-                    f"{settings.base_url}/webhooks/telnyx/voice/record/answer"
-                ),
+                "telnyx_dialin_answer_url": f"{settings.base_url}/telnyx/answer",
                 "autoconfigure_did": format_phone_display(autoconfigure_did),
-                "autoconfigure_answer_url": autoconfigure_answer_url,
                 "default_caller_id_input": format_phone_display(
                     default_caller_id_input or remembered_caller or ""
                 ),
@@ -1194,7 +1190,6 @@ def create_ui_router(
         telnyx_api_key: str = "",
         telnyx_public_key: str = "",
         autoconfigure_did: str = "",
-        autoconfigure_answer_url: str = "",
         church_phone_number: str = "",
         default_caller_id: str = "",
         verify_number: str = "",
@@ -1211,11 +1206,11 @@ def create_ui_router(
         caller = normalize_phone(caller_input) if caller_input else None
 
         def render_error(message: str) -> HTMLResponse:
-            # Manual override fields (wake URL, manual DID binding) live on the
+            # Manual override fields (manual DID binding) live on the
             # Advanced tab now; errors involving them re-render there.
             error_tab = (
                 "advanced"
-                if (autoconfigure_did.strip() or autoconfigure_answer_url.strip())
+                if autoconfigure_did.strip()
                 and not (church_phone_number.strip() or default_caller_id.strip())
                 else "telephony"
             )
@@ -1225,7 +1220,6 @@ def create_ui_router(
                 flash=message,
                 active_tab=error_tab,
                 autoconfigure_did=autoconfigure_did,
-                autoconfigure_answer_url=autoconfigure_answer_url,
                 church_phone_number_input=caller_input,
                 default_caller_id_input=caller_input,
                 verify_number_input=verify_number,
@@ -1273,9 +1267,6 @@ def create_ui_router(
                 return render_error("Enter a valid US phone number for the manual dial-in number.")
             if manual_did is None and settings.dialin_number:
                 manual_did = normalize_phone(settings.dialin_number)
-            answer_url = autoconfigure_answer_url.strip() or None
-            if answer_url is not None and not answer_url.startswith(("https://", "http://")):
-                return render_error("Custom wake URL must start with https:// or http://")
             provider = ByoTelnyxProvider(
                 api_key, (church.telnyx_connection_id or "") if church is not None else ""
             )
@@ -1283,7 +1274,6 @@ def create_ui_router(
                 result = await provider.autoconfigure(
                     settings.base_url,
                     dialin_number=manual_did,
-                    dialin_answer_url=answer_url,
                 )
             except TelnyxAutoconfigureError as exc:
                 await provider.aclose()
@@ -1349,7 +1339,6 @@ def create_ui_router(
                                 "number Herald should use, or buy the closest new local number."
                             ),
                             autoconfigure_did=autoconfigure_did,
-                            autoconfigure_answer_url=autoconfigure_answer_url,
                             church_phone_number_input=caller_input,
                             default_caller_id_input=caller_input,
                             verify_number_input=verify_number,
@@ -1442,7 +1431,6 @@ def create_ui_router(
         telnyx_api_key: Annotated[str, Form()] = "",
         telnyx_public_key: Annotated[str, Form()] = "",
         autoconfigure_did: Annotated[str, Form()] = "",
-        autoconfigure_answer_url: Annotated[str, Form()] = "",
         church_phone_number: Annotated[str, Form()] = "",
         default_caller_id: Annotated[str, Form()] = "",
         verify_number: Annotated[str, Form()] = "",
@@ -1466,7 +1454,6 @@ def create_ui_router(
             telnyx_api_key=telnyx_api_key,
             telnyx_public_key=telnyx_public_key,
             autoconfigure_did=autoconfigure_did,
-            autoconfigure_answer_url=autoconfigure_answer_url,
             church_phone_number=church_phone_number,
             default_caller_id=default_caller_id,
             verify_number=verify_number,

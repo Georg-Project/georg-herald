@@ -1135,6 +1135,7 @@ def create_webhooks_router(
         def verify_texml_request(request: Request, body: bytes) -> bool:
             return verify_telnyx(request, body)
 
+        @router.post("/telnyx/answer")
         @router.post("/webhooks/telnyx/voice/record/answer")
         async def telnyx_dialin_answer(request: Request) -> Response:
             body = await request.body()

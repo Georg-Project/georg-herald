@@ -189,7 +189,6 @@ class ByoTelnyxProvider:
         base_url: str,
         *,
         dialin_number: str | None = None,
-        dialin_answer_url: str | None = None,
     ) -> TelnyxAutoconfigureResult:
         """One-click Telnyx account setup: outbound voice profile, Call Control
         application, TeXML application, and optional inbound DID binding.
@@ -243,33 +242,14 @@ class ByoTelnyxProvider:
             name_field="application_name",
         )
 
-        answer_url = dialin_answer_url or f"{base}/webhooks/telnyx/voice/record/answer"
+        answer_url = f"{base}/telnyx/answer"
         texml_payload = {
             "friendly_name": "Georg Herald Dial-In",
             "voice_url": answer_url,
         }
-        texml_id, texml_created, texml_row = await self._find_or_create_application(
+        texml_id, texml_created, _texml_row = await self._find_or_create_application(
             "texml_applications", "Georg Herald Dial-In", texml_payload, texml_payload
         )
-        existing_voice_url = str(texml_row.get("voice_url") or "")
-        default_derived = existing_voice_url.endswith("/webhooks/telnyx/voice/record/answer")
-        if (
-            not texml_created
-            and dialin_answer_url is None
-            and existing_voice_url
-            and not default_derived
-            and existing_voice_url != answer_url
-        ):
-            # A rerun with the wake-URL field blank must not clobber a custom
-            # wake URL (e.g. the Lambda wake endpoint) set on a previous run.
-            # URLs ending in Herald's own dial-in answer path are default-derived,
-            # not custom: they follow the current base URL instead, so a public
-            # address change does not leave dial-in calls going to a retired host.
-            restore_payload = dict(texml_payload)
-            restore_payload["voice_url"] = existing_voice_url
-            await self._config_request(
-                "PATCH", f"texml_applications/{texml_id}", restore_payload
-            )
 
         bound_did_masked: str | None = None
         if dialin_number:

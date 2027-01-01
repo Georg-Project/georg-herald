@@ -238,11 +238,9 @@
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <div class="card">
   <h2>Re-run auto-configure with overrides</h2>
-  <p class="muted">Re-runs the automatic Telnyx configuration, optionally binding a specific dial-in number or using a custom TeXML wake URL (e.g. the AWS Lambda wake endpoint).</p>
+  <p class="muted">Re-runs the automatic Telnyx configuration, optionally binding a specific dial-in number.</p>
   <label>Manual dial-in number to bind (optional)</label>
   <input type="tel" name="autoconfigure_did" placeholder="512-555-0100" value="{{ autoconfigure_did or '' }}">
-  <label>Custom TeXML wake URL (optional)</label>
-  <input type="url" name="autoconfigure_answer_url" placeholder="{{ telnyx_dialin_answer_url }}" value="{{ autoconfigure_answer_url or '' }}">
   <div class="actions">
     <button type="submit" class="secondary">Re-run auto-configure</button>
   </div>

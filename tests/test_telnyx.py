@@ -881,7 +881,8 @@ def test_settings_provider_switch_and_onboarding(tmp_path: Path) -> None:
     assert 'name="telnyx_api_key"' in page.text
     advanced = client.get("/settings?tab=advanced")
     assert "/webhooks/telnyx/voice/events" in advanced.text
-    assert "/webhooks/telnyx/voice/record/answer" in advanced.text
+    assert "/telnyx/answer" in advanced.text
+    assert 'name="autoconfigure_answer_url"' not in advanced.text
 
     # Plivo is hidden from the UI: no selector option or credential fields.
     assert 'option value="plivo"' not in page.text
@@ -1250,9 +1251,7 @@ async def test_autoconfigure_creates_all_resources_and_binds_did() -> None:
     assert cc["webhook_api_version"] == "2"
     assert cc["outbound"]["outbound_voice_profile_id"] == "ovp-1"
     texml = posts[("POST", "/v2/texml_applications")]
-    assert texml["voice_url"] == (
-        "https://herald.example.org/webhooks/telnyx/voice/record/answer"
-    )
+    assert texml["voice_url"] == "https://herald.example.org/telnyx/answer"
     voice = posts[("PATCH", "/v2/phone_numbers/pn-1")]
     assert voice["connection_id"] == "texml-app-1"
 
@@ -1274,20 +1273,19 @@ async def test_autoconfigure_idempotent_reuses_existing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_autoconfigure_custom_wake_url_and_missing_did() -> None:
+async def test_autoconfigure_missing_did_warns_and_uses_wake_answer_url() -> None:
     client, requests = autoconfigure_transport(with_did=False)
     provider = ByoTelnyxProvider("key", "", client=client)
     result = await provider.autoconfigure(
         "https://herald.example.org",
         dialin_number="+12025550199",
-        dialin_answer_url="https://lambda.example.org/telnyx/answer",
     )
     texml = next(
         json.loads(r.content)
         for r in requests
         if r.method == "POST" and r.url.path == "/v2/texml_applications"
     )
-    assert texml["voice_url"] == "https://lambda.example.org/telnyx/answer"
+    assert texml["voice_url"] == "https://herald.example.org/telnyx/answer"
     assert result.bound_did_masked is None
     assert result.warnings  # clean warning that the DID is not on the account
 
@@ -1399,7 +1397,6 @@ def test_autoconfigure_route_fails_cleanly_without_api_key(tmp_path: Path) -> No
         data={
             "csrf_token": csrf(client),
             "autoconfigure_did": "+12025550143",
-            "autoconfigure_answer_url": "https://wake.example.com/telnyx/answer",
             "default_caller_id": "+12025550199",
             "verify_number": "+12025550188",
         },
@@ -1597,8 +1594,8 @@ def test_settings_caller_id_verify_requires_csrf(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_autoconfigure_rerun_preserves_custom_wake_url() -> None:
-    """A rerun with the wake field blank must not clobber a custom wake URL."""
+async def test_autoconfigure_rerun_always_sets_wake_answer_url() -> None:
+    """Auto-configure always points Telnyx dial-in to {base_url}/telnyx/answer."""
     client, requests = autoconfigure_transport(existing=True)
     provider = ByoTelnyxProvider("key", "", client=client)
     await provider.autoconfigure("https://herald.example.org")
@@ -1608,7 +1605,18 @@ async def test_autoconfigure_rerun_preserves_custom_wake_url() -> None:
         if r.method == "PATCH" and r.url.path == "/v2/texml_applications/texml-app-1"
     ]
     assert texml_patches
-    assert texml_patches[-1]["voice_url"] == "https://lambda.example.org/telnyx/answer"
+    assert texml_patches[-1]["voice_url"] == "https://herald.example.org/telnyx/answer"
+
+
+def test_telnyx_answer_alias_works_directly(tmp_path: Path) -> None:
+    """POST /telnyx/answer serves the same signed TeXML PIN prompt directly on
+    always-on installs (without CloudFront/Lambda in front)."""
+    _settings, _app, client, _factory = make_ivr_app(tmp_path)
+    bad = texml_post(client, "/telnyx/answer", {}, signed=False)
+    assert bad.status_code == 403
+    ok = texml_post(client, "/telnyx/answer", {}, signed=True)
+    assert ok.status_code == 200
+    assert "/webhooks/telnyx/voice/record/verify-pin" in ok.text
 
 
 def test_verification_cookie_does_not_expose_phone_number(tmp_path: Path) -> None:
@@ -1680,9 +1688,7 @@ async def test_autoconfigure_rerun_updates_stale_default_voice_url() -> None:
         if r.method == "PATCH" and r.url.path == "/v2/texml_applications/texml-1"
     ]
     assert texml_patches
-    assert texml_patches[-1]["voice_url"] == (
-        "https://new-host.example.org/webhooks/telnyx/voice/record/answer"
-    )
+    assert texml_patches[-1]["voice_url"] == "https://new-host.example.org/telnyx/answer"
 
 
 def test_settings_autoconfigure_failed_key_does_not_replace_working_credentials(
@@ -1965,7 +1971,6 @@ def test_autoconfigure_number_order_error_is_clean_and_preserves_inputs(
         data={
             "csrf_token": csrf(client),
             "church_phone_number": "(512) 555-0100",
-            "autoconfigure_answer_url": "https://wake.example.com/telnyx/answer",
         },
         follow_redirects=False,
     )
