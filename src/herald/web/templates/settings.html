@@ -21,7 +21,11 @@
   <a class="tab{% if active_tab == 'advanced' %} active{% endif %}" href="/settings?tab=advanced"{% if active_tab == 'advanced' %} aria-current="page"{% endif %}>Advanced</a>
 </nav>
 {% else %}
+{% if active_tab == 'telephony' %}
 <p class="muted" style="margin-bottom:1rem;"><a href="/settings?tab=advanced">Advanced / manual setup</a> (not normally needed)</p>
+{% else %}
+<p style="margin-bottom:1rem;"><a href="/settings?tab=telephony">{% if setup_state == 'unconfigured' %}&larr; Back to initial setup{% else %}&larr; Back to phone verification{% endif %}</a></p>
+{% endif %}
 {% endif %}
 
 {% if active_tab == 'general' and not setup_mode %}

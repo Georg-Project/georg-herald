@@ -603,3 +603,35 @@ def test_key_rotation_reverifies_saved_number_when_listed(
     with factory() as session:
         church = session.execute(select(ChurchSettings)).scalar_one()
         assert church.caller_id_attestation == CallerIdAttestation.VERIFIED_EXTERNAL
+
+
+def test_step1_advanced_tab_links_back_to_initial_setup(env) -> None:
+    _s, _a, client, _t, _f = env
+    login_admin(client)
+    for tab in ("advanced", "oidc"):
+        page = client.get(f"/settings?tab={tab}")
+        assert page.status_code == 200, tab
+        assert '<a href="/settings?tab=telephony">' in page.text, tab
+        assert "Back to initial setup" in page.text, tab
+        # No dead self-link back to advanced.
+        assert "Advanced / manual setup</a> (not normally needed)" not in page.text, tab
+
+
+def test_step1_telephony_tab_keeps_advanced_link(env) -> None:
+    _s, _a, client, _t, _f = env
+    login_admin(client)
+    page = client.get("/settings?tab=telephony")
+    assert page.status_code == 200
+    assert '<a href="/settings?tab=advanced">Advanced / manual setup</a>' in page.text
+
+
+def test_step2_advanced_tab_links_back_to_verification(env) -> None:
+    _s, _a, client, _t, factory = env
+    login_admin(client)
+    configure_church(factory, verified=False)
+    for tab in ("advanced", "oidc"):
+        page = client.get(f"/settings?tab={tab}")
+        assert page.status_code == 200, tab
+        assert '<a href="/settings?tab=telephony">' in page.text, tab
+        assert "Back to phone verification" in page.text, tab
+        assert "Advanced / manual setup</a> (not normally needed)" not in page.text, tab
